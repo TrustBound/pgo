@@ -14,6 +14,15 @@
 -include_lib("pg_types/include/pg_types.hrl").
 -include_lib("kernel/include/logger.hrl").
 
+%% last_reload is the time when the last load that worked started. The
+%% load reads pg_type after that time, so it sees every type that was
+%% committed before it. A request made before that time is for a type that
+%% was committed before the request, so that load has it, and the request
+%% needs no new load. A request made after that time can be for a type
+%% that was committed after the load read pg_type, so it loads again.
+%% Before, last_reload was the time when the load ended, and a request
+%% made during a load was skipped, also for a type that the load did not
+%% see.
 -record(data, {pool        :: atom(),
                pool_config  :: dream_postgres_driver:pool_config(),
                last_reload :: integer() | undefined}).
@@ -48,30 +57,36 @@ callback_mode() ->
 
 ready(internal, load, Data=#data{pool=Pool,
                                  pool_config=PoolConfig}) ->
+    Start = erlang:monotonic_time(),
     case load(Pool, -1, 0, PoolConfig) of
         failed ->
             %% not using a timer because this initial load, so want to block
             timer:sleep(500),
             {keep_state_and_data, [{next_event, internal, load}]};
         _ ->
-            {keep_state, Data#data{last_reload=erlang:monotonic_time()}}
+            {keep_state, Data#data{last_reload=Start}}
     end;
-ready({call, From}, {reload, RequestTime}, Data=#data{pool=Pool,
-                                                      pool_config=PoolConfig,
-                                                      last_reload=LastReload}) ->
-    load(Pool, LastReload, RequestTime, PoolConfig),
-    {keep_state, Data#data{last_reload=erlang:monotonic_time()}, [{reply, From, ok}]};
-ready(cast, {reload, RequestTime}, Data=#data{pool=Pool,
-                                              pool_config=PoolConfig,
-                                              last_reload=LastReload}) ->
-    load(Pool, LastReload, RequestTime, PoolConfig),
-    {keep_state, Data#data{last_reload=erlang:monotonic_time()}};
+ready({call, From}, {reload, RequestTime}, Data) ->
+    {keep_state, reload(RequestTime, Data), [{reply, From, ok}]};
+ready(cast, {reload, RequestTime}, Data) ->
+    {keep_state, reload(RequestTime, Data)};
 ready(_, _, _Data) ->
     keep_state_and_data.
 
 terminate(_, _, _Data) ->
     %% TODO: add trap_exit and tell pg_types to erase all pool data?
     ok.
+
+%% loads the types for a request of RequestTime, unless a load that
+%% started after the request already worked. A load that failed does not
+%% change last_reload, so the next request tries again.
+reload(RequestTime, Data=#data{pool=Pool, pool_config=PoolConfig, last_reload=LastReload}) ->
+    Start = erlang:monotonic_time(),
+    case load(Pool, LastReload, RequestTime, PoolConfig) of
+        failed -> Data;
+        ok -> Data;
+        _TypeInfos -> Data#data{last_reload=Start}
+    end.
 
 load(Pool, LastReload, RequestTime, PoolConfig) when LastReload < RequestTime ->
     try dream_postgres_driver_handler:open(Pool, PoolConfig) of

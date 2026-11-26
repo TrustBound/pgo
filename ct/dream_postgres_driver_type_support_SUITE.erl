@@ -43,7 +43,7 @@ groups() ->
                                range_domain_text]},
      {reload, [], [new_type_read_and_send, unknown_oid_after_reload,
                    unknown_oid_one_reload_for_many_columns, unknown_oid_parameter,
-                   unknown_oid_null_parameter]},
+                   unknown_oid_null_parameter, new_type_during_a_load]},
      {non_finite, [], [point_nan, point_infinity, line_nan, lseg_nan, box_nan,
                        path_nan, polygon_infinity, circle_infinity, array_of_points_nan,
                        column_name_as_atom,
@@ -344,6 +344,56 @@ unknown_oid_null_parameter(_Config) ->
     reset_reloads(),
     ?assertEqual([{true}], rows("select $1::pg_node_tree is null", [null])),
     ?assertEqual(1, reloads()).
+
+%% A type made while a load of the types is running: the load read pg_type
+%% before the commit and ends after the query of the new type asked for a
+%% reload. That reload must still load the types. Before the fix, the type
+%% server skipped a request that was older than the end of the last load,
+%% so the query got unknown_oid. The gate module holds the load after it
+%% read pg_type, so the order is the same in each run.
+new_type_during_a_load(_Config) ->
+    Pool = support_race,
+    Modules = application:get_env(pg_types, modules, []),
+    application:set_env(pg_types, modules, Modules ++ [dream_postgres_driver_test_gate_type]),
+    {ok, Pid} = dream_postgres_driver_sup:start_child(Pool, #{pool_size => 2,
+                                                              database => "test",
+                                                              user => "test",
+                                                              password => "password"}),
+    try
+        ?assertEqual([{1}], rows_on(Pool, "select 1", [], #{})),
+        Self = self(),
+        %% 1. a load starts and reads pg_type, then waits at the gate
+        dream_postgres_driver_test_gate_type:close(),
+        spawn_link(fun() -> ok = dream_postgres_driver_test_utils:reload_types(Pool),
+                            Self ! first_load_done end),
+        TypeServer = receive {gate_waiting, Waiting} -> Waiting end,
+        %% 2. the type is committed after that read
+        Type = ["support_race_", integer_to_list(os:system_time(microsecond))],
+        ok(query(dream_postgres_driver_default, ["create type ", Type, " as enum ('a')"], [], #{})),
+        %% 3. a query of the type asks for a reload while the load waits
+        spawn_link(fun() -> Self ! {read, query(Pool, ["select 'a'::", Type], [], #{})} end),
+        wait_for_message(TypeServer),
+        %% 4. the first load ends, then the reload of the query
+        dream_postgres_driver_test_gate_type:open(TypeServer),
+        receive first_load_done -> ok end,
+        Result = receive {read, R} -> R end,
+        ?assertMatch(#{rows := [{<<"a">>}]}, Result)
+    after
+        ok = supervisor:terminate_child(dream_postgres_driver_sup, Pid),
+        application:set_env(pg_types, modules, Modules),
+        persistent_term:erase(dream_postgres_driver_test_gate_type)
+    end.
+
+%% waits until the reload request of the query is in the mailbox of the
+%% type server
+wait_for_message(Pid) ->
+    case erlang:process_info(Pid, message_queue_len) of
+        {message_queue_len, N} when N > 0 ->
+            ok;
+        _ ->
+            timer:sleep(5),
+            wait_for_message(Pid)
+    end.
 
 %% geometric values with a coordinate that is not finite
 
