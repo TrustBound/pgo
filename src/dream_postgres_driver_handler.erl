@@ -58,6 +58,8 @@ resolve_password(Options) ->
     |   {parse_complete_with_params, iodata(), [any()]}
         % expect parameter_description
     |   {parameter_description_with_params, iodata(), [any()]}
+        % expect row_description or no_data, then send the bind (text_columns)
+    |   {row_description_with_params, [any()], [oid()]}
         % expect row_description or no_data
     |   pre_bind_row_description
         % expect bind_complete
@@ -542,13 +544,20 @@ extended_query(Conn=#conn{socket=Socket,
                           pool=Pool}, Query, Parameters, DecodeOptions, PerRowFun, Acc0) ->
     _ = setopts(SocketModule, Socket, [{active, false}]),
     ParseMessage = dream_postgres_driver_protocol:encode_parse_message("", Query, []),
-    %% We ask for a description of parameters only if required.
-    PacketT = case dream_postgres_driver_query_cache:lookup(Pool, Query) of
+    %% We ask for a description of parameters only if required. A query
+    %% with text_columns needs the number of its result columns for the
+    %% format codes of the bind, so it always asks for the description.
+    TextColumns = proplists:get_value(text_columns, DecodeOptions, []),
+    CacheLookup = case TextColumns of
+                      [] -> dream_postgres_driver_query_cache:lookup(Pool, Query);
+                      _ -> not_found
+                  end,
+    PacketT = case CacheLookup of
                   DataTypes when is_list(DataTypes) ->
                       case encode_bind_describe_execute(Conn, Parameters, DataTypes) of
                           {ok, BindExecute} ->
                               {ok, [ParseMessage, BindExecute], parse_complete,
-                               after_bind_options(Pool, DataTypes, DecodeOptions)};
+                               after_bind_options(Pool, Parameters, DataTypes, DecodeOptions)};
                           {_, _} = Error ->
                               Error
                       end;
@@ -602,11 +611,15 @@ setopts(ssl, Socket, Options) ->
 
 -spec encode_bind_describe_execute(dream_postgres_driver_pool:conn(), [any()], [oid()]) -> {ok, iodata()} | {term(), any()}.
 encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes) ->
+    encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes, all_binary).
+
+encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes, ResultFormats) ->
     DescribeMessage = dream_postgres_driver_protocol:encode_describe_message(portal, ""),
     ExecuteMessage = dream_postgres_driver_protocol:encode_execute_message("", 0),
     SyncOrFlushMessage = dream_postgres_driver_protocol:encode_sync_message(),
     try
-        BindMessage = dream_postgres_driver_protocol:encode_bind_message(Conn, "", "", Parameters, ParameterDataTypes),
+        BindMessage = dream_postgres_driver_protocol:encode_bind_message(Conn, "", "", Parameters,
+                                                                        ParameterDataTypes, ResultFormats),
         SinglePacket = [BindMessage, DescribeMessage, ExecuteMessage, SyncOrFlushMessage],
         {ok, SinglePacket}
     catch
@@ -620,11 +633,56 @@ encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes) ->
 %% parameter has an oid with no type info, the bind loads the types again,
 %% so the row description of the same query does not load them again: a
 %% query loads the types at most one time.
-after_bind_options(Pool, ParameterDataTypes, DecodeOptions) ->
-    case lists:any(fun(Oid) -> pg_types:lookup_type_info(Pool, Oid) =:= unknown_oid end,
-                   ParameterDataTypes) of
+%% A {text_format, Text} parameter needs no type info, so it does not count.
+after_bind_options(Pool, Parameters, ParameterDataTypes, DecodeOptions) ->
+    case lists:any(fun({Parameter, Oid}) ->
+                           not dream_postgres_driver_protocol:is_text_format(Parameter)
+                               andalso pg_types:lookup_type_info(Pool, Oid) =:= unknown_oid
+                   end, lists:zip(Parameters, ParameterDataTypes, trim)) of
         true -> [no_reload_types | DecodeOptions];
         false -> DecodeOptions
+    end.
+
+%% Sends the bind, the describe of the portal and the execute, after the
+%% description of the statement, and goes on in NextState.
+bind_after_description(Conn=#conn{pool=Pool, socket=Socket, socket_module=SocketModule},
+                       Parameters, ParameterDataTypes, ResultFormats, NextState,
+                       DecodeFun, Acc0, DecodeOptions) ->
+    case encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes, ResultFormats) of
+        {ok, SinglePacket} ->
+            case send(SocketModule, Socket, SinglePacket) of
+                ok ->
+                    receive_loop(NextState, DecodeFun, Acc0,
+                                 after_bind_options(Pool, Parameters, ParameterDataTypes, DecodeOptions),
+                                 Conn);
+                {error, _} = SendError ->
+                    SendError
+            end;
+        {_, _} = Error ->
+            sync_and_flush(Error, Conn)
+    end.
+
+%% After the parse and the describe, the server waits for more messages:
+%% a sync ends the query, and the result is Error.
+sync_and_flush(Error, Conn=#conn{socket=Socket, socket_module=SocketModule}) ->
+    case send(SocketModule, Socket, dream_postgres_driver_protocol:encode_sync_message()) of
+        ok -> flush_until_ready_for_query(Error, Conn);
+        {error, _} = SendSyncPacketError -> SendSyncPacketError
+    end.
+
+%% The result format codes for a query with text_columns: text (0) for
+%% each column in TextColumns, binary (1) for the others. An index that is
+%% not a column (from 0 to Count - 1) is the error
+%% {text_column_out_of_range, Index, Count}.
+result_formats(TextColumns, Count) ->
+    case [Index || Index <- TextColumns, not (is_integer(Index) andalso Index >= 0 andalso Index < Count)] of
+        [] ->
+            {ok, [case lists:member(Column, TextColumns) of
+                      true -> text;
+                      false -> binary
+                  end || Column <- lists:seq(0, Count - 1)]};
+        [Index | _] ->
+            {error, {text_column_out_of_range, Index, Count}}
     end.
 
 -spec receive_loop(extended_query_loop_state(), dream_postgres_driver:decode_fun(), list(), list(), dream_postgres_driver:conn())
@@ -659,26 +717,31 @@ receive_loop0(#parse_complete{}, {parse_complete_with_params, Query, Parameters}
     receive_loop({parameter_description_with_params, Query, Parameters}, DecodeFun, Acc0, DecodeOptions, Conn);
 receive_loop0(#parameter_description{data_types=ParameterDataTypes},
               {parameter_description_with_params, Query, Parameters}, DecodeFun,
-              Acc0, DecodeOptions, Conn=#conn{socket=Socket,
-                                              socket_module=SocketModule,
-                                              pool=Pool}) ->
+              Acc0, DecodeOptions, Conn=#conn{pool=Pool}) ->
     dream_postgres_driver_query_cache:insert(Pool, Query, ParameterDataTypes),
-    %% oob_update_oid_map_if_required(Conn, ParameterDataTypes, DecodeOptions),
-    PacketT = encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes),
-    case PacketT of
-        {ok, SinglePacket} ->
-            case send(SocketModule, Socket, SinglePacket) of
-                ok ->
-                    receive_loop(pre_bind_row_description, DecodeFun, Acc0,
-                                 after_bind_options(Pool, ParameterDataTypes, DecodeOptions), Conn);
-                {error, _} = SendError ->
-                    SendError
-            end;
-        {_, _} = Error ->
-            case send(SocketModule, Socket, dream_postgres_driver_protocol:encode_sync_message()) of
-                ok -> flush_until_ready_for_query(Error, Conn);
-                {error, _} = SendSyncPacketError -> SendSyncPacketError
-            end
+    case proplists:get_value(text_columns, DecodeOptions, []) of
+        [] ->
+            bind_after_description(Conn, Parameters, ParameterDataTypes, all_binary,
+                                   pre_bind_row_description, DecodeFun, Acc0, DecodeOptions);
+        _ ->
+            %% the bind needs the number of result columns: wait for the
+            %% row description of the statement
+            receive_loop({row_description_with_params, Parameters, ParameterDataTypes},
+                         DecodeFun, Acc0, DecodeOptions, Conn)
+    end;
+receive_loop0(Message, {row_description_with_params, Parameters, ParameterDataTypes}, DecodeFun,
+              Acc0, DecodeOptions, Conn) when is_record(Message, row_description);
+                                              is_record(Message, no_data) ->
+    Count = case Message of
+                #row_description{count=C} -> C;
+                #no_data{} -> 0
+            end,
+    case result_formats(proplists:get_value(text_columns, DecodeOptions, []), Count) of
+        {ok, Formats} ->
+            bind_after_description(Conn, Parameters, ParameterDataTypes, Formats,
+                                   bind_complete, DecodeFun, Acc0, DecodeOptions);
+        {error, _} = Error ->
+            sync_and_flush(Error, Conn)
     end;
 receive_loop0(#row_description{}, pre_bind_row_description, DecodeFun, Acc0, DecodeOptions, Conn) ->
     receive_loop(bind_complete, DecodeFun, Acc0, DecodeOptions, Conn);
