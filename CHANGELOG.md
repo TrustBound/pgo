@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.2.0] - 2026-11-26
 
-Tests: 217 Common Test cases in about 49 seconds, on PostgreSQL 16.16, 17.12, 18.7 and 19.0 with pgvector 0.8.7 (OTP 29.1.2, Apple M1 Max, 64 GB, macOS 26.5.1). 209 pass. The 8 cases of the `ssl` group fail with `ssl_not_started` on this machine, as they do on 1.0.0 and 1.1.0. The new `dream_postgres_driver_type_support_SUITE` makes about 13,000 random values with fixed seeds on each version (1,000 for each of `vector`, `halfvec`, `sparsevec`, `ltree`, `lquery`, `ltxtquery`, `numrange`, `nummultirange`, a composite, an anonymous record, a `numeric[]` parameter and a `0x`/`0o`/`0b` text, and 250 for each array and nested composite). Each value goes through the driver in both directions and gets the same `::text` from the server, with no difference.
+Tests: 219 Common Test cases in about 52 seconds, on PostgreSQL 16.16, 17.12, 18.7 and 19.0 with pgvector 0.8.7 (OTP 29.1.2, Apple M1 Max, 64 GB, macOS 26.5.1). 211 pass. The 8 cases of the `ssl` group fail with `ssl_not_started` on this machine, as they do on 1.0.0 and 1.1.0. The new `dream_postgres_driver_type_support_SUITE` makes about 14,000 random values with fixed seeds on each version (1,000 for each of `vector`, `halfvec`, `sparsevec`, `ltree`, `lquery`, `ltxtquery`, `numrange`, `nummultirange`, a composite, an anonymous record, a `numeric[]` parameter, a `0x`/`0o`/`0b` text and an `hstore` in a schema outside the `search_path`, and 250 for each array and nested composite). Each value goes through the driver in both directions and gets the same `::text` from the server, with no difference.
 
 ### Added
 - Codecs for the pgvector types. `vector` and `halfvec` are lists of floats. `sparsevec` is `{sparse_vector, Dimensions, [{Index, Value}]}`, with the index from 1. The module `dream_postgres_driver_type_pgvector` registers `vector_send`, `halfvec_send` and `sparsevec_send`, so each database gets the oids of its own install. A term of the wrong shape is a `badarg_encoding` error.
@@ -22,7 +22,9 @@ Tests: 217 Common Test cases in about 49 seconds, on PostgreSQL 16.16, 17.12, 18
 - The default test server is `dream-test-postgres:17` (alpine), not `postgres:17`. It also makes its socket in `/tmp/postgresql` of the host, where the host allows it.
 
 ### Fixed
-- A `point`, `line`, `lseg`, `box`, `path`, `polygon` or `circle` with a `NaN` or an infinite coordinate gives `{error, #{error := badarg_decoding, reason := non_finite_coordinate, type := Name}}`, and the connection stays usable. Before, the caller crashed with a `function_clause`.
+- A `point`, `line`, `lseg`, `box`, `path`, `polygon` or `circle` with a `NaN` or an infinite coordinate gives `{error, #{error := badarg_decoding, reason := non_finite_coordinate, type := Name, column := Column}}`, and the connection stays usable. `Column` is the name of the result column. An `unknown_oid` error of a result column also has `column`. Before, the caller crashed with a `function_clause`.
+- An `hstore` value can be `null`: it goes as the length -1 of the binary form. Before, pg_hstore crashed on it. `dream_postgres_driver_type_hstore` replaces pg_hstore.
+- A type of an extension in a schema that is not in the `search_path` (`create extension hstore schema ext`) gets its codec. The type query gave the send function as a regproc, which has the schema in that case (`ext.hstore_send`), and no codec matched it. The query now reads the bare `proname` from `pg_proc` by the oid of each type function.
 
 ## [1.1.0] - 2026-11-25
 

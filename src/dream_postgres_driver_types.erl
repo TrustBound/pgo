@@ -50,7 +50,8 @@ modules() ->
      dream_postgres_driver_type_record,
      dream_postgres_driver_type_geometric,
      dream_postgres_driver_type_pgvector,
-     dream_postgres_driver_type_ltree].
+     dream_postgres_driver_type_ltree,
+     dream_postgres_driver_type_hstore].
 
 %% @doc Sets the pg_types `modules' setting to the dream_postgres_driver modules,
 %% followed by the modules that were already set and are not dream_postgres_driver

@@ -35,6 +35,8 @@ format_error({parameters, Needed, Given}) ->
     io_lib:format("parameters needed for query not equal to number of arguments ~b != ~b", [Needed, Given]);
 format_error(#{error := unknown_oid, oid := Oid}) ->
     io_lib:format("No codec for the type with oid ~b, also after the types were loaded again", [Oid]);
+format_error(#{error := badarg_decoding, reason := non_finite_coordinate, type := Type, column := Column}) ->
+    io_lib:format("Error decoding column ~ts of type ~ts. A coordinate is NaN or infinite, which an Erlang float cannot hold.", [Column, Type]);
 format_error(#{error := badarg_decoding, reason := non_finite_coordinate, type := Type}) ->
     io_lib:format("Error decoding type ~s. A coordinate is NaN or infinite, which an Erlang float cannot hold.", [Type]).
 
@@ -645,16 +647,23 @@ decode_row0([], [], _OIDMap, _DecodeOptions, Acc) ->
     list_to_tuple(lists:reverse(Acc)).
 
 decode_value(_Desc, null, _OIDMap, _DecodeOptions) -> null;
-decode_value(#row_description_field{type_info={unknown_oid, Oid}}, _Value, _OIDMap, _DecodeOptions) ->
-    error(unknown_oid_error(Oid));
-decode_value(#row_description_field{type_info=TypeInfo,
+decode_value(#row_description_field{name=Name, type_info={unknown_oid, Oid}}, _Value, _OIDMap, _DecodeOptions) ->
+    error((unknown_oid_error(Oid))#{column => Name});
+decode_value(#row_description_field{name=Name,
+                                    type_info=TypeInfo,
                                     data_type_oid=_DataTypeOID,
                                     format=binary}, Value, _OIDMap, DecodeOptions) ->
-    case proplists:get_bool(numeric_as_text, DecodeOptions) of
-        true ->
-            pg_types:decode(Value, dream_postgres_driver_numeric_text:type_info(TypeInfo));
-        false ->
-            pg_types:decode(Value, TypeInfo)
+    try
+        case proplists:get_bool(numeric_as_text, DecodeOptions) of
+            true ->
+                pg_types:decode(Value, dream_postgres_driver_numeric_text:type_info(TypeInfo));
+            false ->
+                pg_types:decode(Value, TypeInfo)
+        end
+    catch
+        %% the type module does not know the column, the row description does
+        error:Error=#{error := Tag} when Tag =:= badarg_decoding; Tag =:= unknown_oid ->
+            error(Error#{column => Name})
     end;
 decode_value(#row_description_field{format = text}, _Value, _OIDMap, _DecodeOptions) ->
     throw(no_text_format_support).

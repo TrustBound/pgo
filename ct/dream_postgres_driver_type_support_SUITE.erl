@@ -46,12 +46,14 @@ groups() ->
                    unknown_oid_null_parameter]},
      {non_finite, [], [point_nan, point_infinity, line_nan, lseg_nan, box_nan,
                        path_nan, polygon_infinity, circle_infinity, array_of_points_nan,
+                       column_name_as_atom,
                        finite_values_unchanged]},
      {versions, [], [random_vector, random_halfvec, random_sparsevec,
                      random_ltree, random_lquery, random_ltxtquery,
                      random_numrange, random_nummultirange, random_composite,
                      random_numrange_array, random_anonymous_record,
-                     random_numeric_array_encode, random_non_decimal_encode]}].
+                     random_numeric_array_encode, random_non_decimal_encode,
+                     random_hstore]}].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(dream_postgres_driver),
@@ -71,6 +73,15 @@ end_per_suite(_Config) ->
 init_per_group(versions, Config) ->
     Pools = dream_postgres_driver_test_utils:version_pools("type_support"),
     [prepare(Pool) || Pool <- Pools, Pool =/= dream_postgres_driver_default],
+    %% hstore in a schema of its own, which is not in the search_path, so
+    %% the send function of the type is ext.hstore_send as a regproc. Not
+    %% on the default server: dream_postgres_driver_basic_SUITE makes
+    %% hstore there in public.
+    [begin
+         [ok(query(Pool, Sql, [], #{})) || Sql <- ["create schema if not exists ext",
+                                                   "create extension if not exists hstore schema ext"]],
+         ok = dream_postgres_driver_test_utils:reload_types(Pool)
+     end || Pool <- Pools, Pool =/= dream_postgres_driver_default],
     [{pools, Pools} | Config];
 init_per_group(reload, Config) ->
     %% call_count counts the calls of every process
@@ -304,7 +315,8 @@ unknown_oid_after_reload(_Config) ->
     reset_reloads(),
     ?assertEqual({error, #{error => unknown_oid,
                            module => dream_postgres_driver_protocol,
-                           oid => 194}},
+                           oid => 194,
+                           column => <<"ev_action">>}},
                  dream_postgres_driver:query("select ev_action from pg_rewrite limit 1")),
     ?assertEqual(1, reloads()),
     ?assertEqual("No codec for the type with oid 194, also after the types were loaded again",
@@ -336,31 +348,36 @@ unknown_oid_null_parameter(_Config) ->
 %% geometric values with a coordinate that is not finite
 
 point_nan(_Config) ->
-    non_finite("select point('NaN'::float8, 1)", <<"point">>).
+    non_finite("select point('NaN'::float8, 1) as v", <<"point">>).
 
 point_infinity(_Config) ->
-    non_finite("select point('-Infinity'::float8, 1)", <<"point">>).
+    non_finite("select point('-Infinity'::float8, 1) as v", <<"point">>).
 
 line_nan(_Config) ->
-    non_finite("select '{NaN,1,2}'::line", <<"line">>).
+    non_finite("select '{NaN,1,2}'::line as v", <<"line">>).
 
 lseg_nan(_Config) ->
-    non_finite("select lseg(point('NaN', 0), point(1, 1))", <<"lseg">>).
+    non_finite("select lseg(point('NaN', 0), point(1, 1)) as v", <<"lseg">>).
 
 box_nan(_Config) ->
-    non_finite("select box(point('NaN', 0), point(1, 1))", <<"box">>).
+    non_finite("select box(point('NaN', 0), point(1, 1)) as v", <<"box">>).
 
 path_nan(_Config) ->
-    non_finite("select '[(0,0),(NaN,1)]'::path", <<"path">>).
+    non_finite("select '[(0,0),(NaN,1)]'::path as v", <<"path">>).
 
 polygon_infinity(_Config) ->
-    non_finite("select '((0,0),(Infinity,1),(1,0))'::polygon", <<"polygon">>).
+    non_finite("select '((0,0),(Infinity,1),(1,0))'::polygon as v", <<"polygon">>).
 
 circle_infinity(_Config) ->
-    non_finite("select '<(0,0),Infinity>'::circle", <<"circle">>).
+    non_finite("select '<(0,0),Infinity>'::circle as v", <<"circle">>).
 
 array_of_points_nan(_Config) ->
-    non_finite("select array[point(1, 1), point('NaN', 0)]", <<"point">>).
+    non_finite("select array[point(1, 1), point('NaN', 0)] as v", <<"point">>).
+
+column_name_as_atom(_Config) ->
+    ?assertMatch({error, #{error := badarg_decoding, column := location}},
+                 dream_postgres_driver:query("select point('NaN', 1) as location", [],
+                                             #{decode_opts => [column_name_as_atom]})).
 
 finite_values_unchanged(_Config) ->
     ?assertEqual([{#{x => 1.0, y => 2.0},
@@ -375,12 +392,17 @@ finite_values_unchanged(_Config) ->
                       "'((0,0),(1,1),(1,0))'::polygon, '<(0,0),2>'::circle")).
 
 non_finite(Query, Type) ->
+    non_finite(Query, Type, <<"v">>).
+
+%% the queries name their column v
+non_finite(Query, Type, Column) ->
     ?assertMatch({error, #{error := badarg_decoding,
                            reason := non_finite_coordinate,
-                           type := Type}},
+                           type := Type,
+                           column := Column}},
                  dream_postgres_driver:query(Query)),
     {error, Error} = dream_postgres_driver:query(Query),
-    ?assertEqual("Error decoding type " ++ binary_to_list(Type)
+    ?assertEqual("Error decoding column " ++ binary_to_list(Column) ++ " of type " ++ binary_to_list(Type)
                  ++ ". A coordinate is NaN or infinite, which an Erlang float cannot hold.",
                  lists:flatten(dream_postgres_driver:format_error(Error))),
     %% the connection stays usable
@@ -528,6 +550,41 @@ non_decimal_text() ->
     Start = case rand:uniform(6) of 1 -> "_"; _ -> "" end,
     Case = case rand:uniform(4) of 1 -> string:uppercase(Prefix); _ -> Prefix end,
     list_to_binary([lists:nth(rand:uniform(3), ["", "-", "+"]), Case, Start, Clean]).
+
+%% hstore with NULL values and random texts, in the schema ext. The
+%% search_path of the pools does not hold ext.
+random_hstore(Config) ->
+    seed(Config, {40, 41, 42}),
+    Values = [#{<<"a">> => null, <<>> => <<>>, <<"b">> => <<"NULL">>}, #{}]
+             ++ [hstore_value() || _ <- lists:seq(1, ?RANDOM_VALUES - 2)],
+    Pools = [Pool || Pool <- ?config(pools, Config), Pool =/= dream_postgres_driver_default],
+    [?assertEqual([{<<"ext.hstore_send">>, <<"\"$user\", public">>}],
+                  rows_on(Pool, "select typsend::text, current_setting('search_path') "
+                                "from pg_type where typname = 'hstore'", [], #{}))
+     || Pool <- Pools],
+    round_trips([{pools, Pools}], "ext.hstore", [quote(hstore_literal(V)) || V <- Values], Values).
+
+hstore_value() ->
+    maps:from_list([{hstore_text(), case rand:uniform(5) of
+                                        1 -> null;
+                                        _ -> hstore_text()
+                                    end} || _ <- lists:seq(1, rand:uniform(10) - 1)]).
+
+hstore_text() ->
+    Chars = [$a, $b, $Z, $0, $\s, $", $\\, $=, $>, $,, $', 16#e9, 16#4e2d, 16#1f600],
+    unicode:characters_to_binary([lists:nth(rand:uniform(length(Chars)), Chars)
+                                  || _ <- lists:seq(1, rand:uniform(12) - 1)]).
+
+hstore_literal(Map) ->
+    lists:join(", ", [[hstore_quote(K), "=>", case V of
+                                                  null -> "NULL";
+                                                  _ -> hstore_quote(V)
+                                              end] || {K, V} <- maps:to_list(Map)]).
+
+hstore_quote(Text) ->
+    Escaped = binary:replace(binary:replace(Text, <<"\\">>, <<"\\\\">>, [global]),
+                             <<"\"">>, <<"\\\"">>, [global]),
+    ["\"", Escaped, "\""].
 
 %% the round trip
 
@@ -705,7 +762,7 @@ ltxtquery_expression(Depth) ->
     end.
 
 quote(Text) ->
-    ["'", string:replace(Text, "'", "''", all), "'"].
+    ["'", binary:replace(unicode:characters_to_binary(Text), <<"'">>, <<"''">>, [global]), "'"].
 
 %% random numeric containers
 

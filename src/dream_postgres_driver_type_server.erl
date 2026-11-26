@@ -92,13 +92,24 @@ load(Pool, LastReload, RequestTime, PoolConfig) when LastReload < RequestTime ->
 load(_, _, _, _) ->
     ok.
 
+%% The name of a function of a type (typsend and the others) without its
+%% schema. A regproc as text has the schema when the schema is not in the
+%% search_path, such as `ext.hstore_send' for an extension in the schema
+%% ext. pg_types matches the codec of a type by the bare name of typsend,
+%% so the query reads proname from pg_proc by the oid of the function. A
+%% type with no such function (0) gets `-', the text of regproc 0.
+-define(PROC_NAME(Column),
+        ["coalesce((SELECT p.proname FROM pg_proc AS p WHERE p.oid = ", Column, "), '-')"]).
+
 %% TODO: only return oids not already selected in previous runs
 %% The base_oid of a range or of a multirange is the oid of the subtype of
 %% its ranges. pg_range.rngmultitypid is new in PostgreSQL 14, so the
 %% multirange join is only in the query for a server of version 14 or later.
 -define(BOOTSTRAP_QUERY(MultirangeJoin),
-        ["SELECT t.oid, t.typname, t.typsend, t.typreceive, t.typlen, "
-         "t.typoutput, t.typinput, t.typelem, coalesce(r.rngsubtype, 0), ARRAY ("
+        ["SELECT t.oid, t.typname, ",
+         ?PROC_NAME("t.typsend"), ", ", ?PROC_NAME("t.typreceive"), ", t.typlen, ",
+         ?PROC_NAME("t.typoutput"), ", ", ?PROC_NAME("t.typinput"), ", "
+         "t.typelem, coalesce(r.rngsubtype, 0), ARRAY ("
          "SELECT a.atttypid FROM pg_attribute AS a "
          "WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped "
          "ORDER BY a.attnum) "

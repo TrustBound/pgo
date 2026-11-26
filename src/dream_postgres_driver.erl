@@ -48,9 +48,11 @@
 
 %% A value of the result that the driver cannot decode, such as a NaN
 %% coordinate of a geometric type (reason non_finite_coordinate). Type is
-%% the name of the type.
+%% the name of the type, and column is the name of the result column (an
+%% atom with the decode option column_name_as_atom).
 -type decoding_error() :: #{error := badarg_decoding,
                             module := module(),
+                            column := binary() | atom(),
                             reason := atom(),
                             type := binary(),
                             value := binary()}.
@@ -62,7 +64,8 @@
 %% until the transaction commits.
 -type unknown_oid_error() :: #{error := unknown_oid,
                                module := module(),
-                               oid := pg_types:oid()}.
+                               oid := pg_types:oid(),
+                               column => binary() | atom()}.
 
 -type pool() :: atom().
 
