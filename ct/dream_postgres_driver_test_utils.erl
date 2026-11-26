@@ -2,6 +2,10 @@
 
 -export([clear_types/1]).
 
+%% the servers of each supported version
+-export([version_pools/1,
+         reload_types/1]).
+
 %% round trips of a type through the server
 -export([rows/1,
          rows/2,
@@ -53,3 +57,40 @@ round_trip(Type, Value, Text, Decoded) ->
 %% for pseudo types, which cannot be the type of a column
 param_text(Type, Value, Text) ->
     ?assertEqual([{Text}], rows(["select ($1::", Type, ")::text"], [Value])).
+
+%% Starts one pool (pool_size 1) for each server in the environment
+%% variable DREAM_POSTGRES_DRIVER_PORTS, a comma list of ports such as
+%% "5516,5517,5518,5519" (the servers postgres-16 to postgres-19 of
+%% docker-compose.yml). The user, the password and the database come from
+%% DREAM_POSTGRES_DRIVER_USER, DREAM_POSTGRES_DRIVER_PASSWORD and
+%% DREAM_POSTGRES_DRIVER_DATABASE, by default those of docker-compose.yml.
+%% Without the ports, the list is the default pool. Each pool name starts
+%% with Prefix and ends with the port.
+version_pools(Prefix) ->
+    case os:getenv("DREAM_POSTGRES_DRIVER_PORTS") of
+        false ->
+            [dream_postgres_driver_default];
+        Ports ->
+            [start_version_pool(Prefix, list_to_integer(Port))
+             || Port <- string:lexemes(Ports, ",")]
+    end.
+
+start_version_pool(Prefix, Port) ->
+    Pool = list_to_atom(Prefix ++ "_" ++ integer_to_list(Port)),
+    {ok, _} = dream_postgres_driver_sup:start_child(
+                Pool, #{pool_size => 1,
+                        port => Port,
+                        database => os:getenv("DREAM_POSTGRES_DRIVER_DATABASE", "test"),
+                        user => os:getenv("DREAM_POSTGRES_DRIVER_USER", "test"),
+                        password => os:getenv("DREAM_POSTGRES_DRIVER_PASSWORD", "password")}),
+    Pool.
+
+%% loads the types of Pool again, for types that a test made after the
+%% pool started
+reload_types(Pool) ->
+    {ok, Ref, Conn} = dream_postgres_driver:checkout(Pool),
+    try
+        dream_postgres_driver_connection:reload_types(Conn)
+    after
+        dream_postgres_driver:checkin(Ref, Conn)
+    end.

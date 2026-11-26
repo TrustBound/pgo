@@ -7,22 +7,91 @@ version: '3.7'
 # The tmpfs is mounted on the data volume of the image:
 # /var/lib/postgresql/data up to PostgreSQL 17, /var/lib/postgresql from 18.
 # CI starts these servers from this file.
+#
+# The servers without SSL use the image dream-test-postgres:<version>, which
+# test/docker/Dockerfile builds: postgres:<version>-alpine with pgvector,
+# hstore, ltree and citext. `docker compose up -d` builds an image that is
+# not there yet. The servers postgres-16 to postgres-19 (ports 5516 to 5519)
+# are for the tests that compare each supported version. Give their ports
+# to the tests in DREAM_POSTGRES_DRIVER_PORTS, for example
+# DREAM_POSTGRES_DRIVER_PORTS=5516,5517,5518,5519 rebar3 ct
+
+x-test-postgres: &test-postgres
+  environment:
+    - POSTGRES_USER=test
+    - POSTGRES_DB=test
+    - POSTGRES_PASSWORD=password
+    - POSTGRES_HOST_AUTH_METHOD=scram-sha-256
+  command: postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off
 
 services:
   postgres:
-    image: postgres:17
-    environment:
-      - POSTGRES_USER=test
-      - POSTGRES_DB=test
-      - POSTGRES_PASSWORD=password
-      - POSTGRES_HOST_AUTH_METHOD=scram-sha-256
+    <<: *test-postgres
+    image: dream-test-postgres:17
+    build:
+      context: test/docker
+      args:
+        PG_MAJOR: 17
+    # The server also makes its socket in /sockets, which is /tmp/postgresql
+    # on the host, for the test that connects through a socket. On Docker
+    # Desktop the server cannot make a socket in a host directory, so it
+    # warns and uses only its own directory. The image's start script gives
+    # only its own directory to the postgres user, so this does it for
+    # /sockets.
+    entrypoint: sh
+    command: |
+      -c "chown postgres /sockets && chmod 3777 /sockets &&
+      exec docker-entrypoint.sh postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c unix_socket_directories=/var/run/postgresql,/sockets"
     volumes:
-    - /tmp/postgresql:/var/run/postgresql
+    - /tmp/postgresql:/sockets
     tmpfs:
       - /var/lib/postgresql/data:rw,size=2g
-    command: postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off
     ports:
       - 5432:5432
+
+  postgres-16:
+    <<: *test-postgres
+    image: dream-test-postgres:16
+    build:
+      context: test/docker
+      args:
+        PG_MAJOR: 16
+    tmpfs:
+      - /var/lib/postgresql/data:rw,size=2g
+    ports:
+      - 5516:5432
+
+  postgres-17:
+    <<: *test-postgres
+    image: dream-test-postgres:17
+    tmpfs:
+      - /var/lib/postgresql/data:rw,size=2g
+    ports:
+      - 5517:5432
+
+  postgres-18:
+    <<: *test-postgres
+    image: dream-test-postgres:18
+    build:
+      context: test/docker
+      args:
+        PG_MAJOR: 18
+    tmpfs:
+      - /var/lib/postgresql:rw,size=2g
+    ports:
+      - 5518:5432
+
+  postgres-19:
+    <<: *test-postgres
+    image: dream-test-postgres:19
+    build:
+      context: test/docker
+      args:
+        PG_MAJOR: 19
+    tmpfs:
+      - /var/lib/postgresql:rw,size=2g
+    ports:
+      - 5519:5432
 
   postgres-ssl:
     image: postgres:17

@@ -5,12 +5,9 @@
 %%
 %% The group `versions' compares the driver with the text that PostgreSQL
 %% itself writes, for a fixed-seed set of random values, on each server in
-%% the environment variable DREAM_POSTGRES_DRIVER_NUMERIC_PORTS (a comma
-%% list of ports, such as "5416,5417,5418,5419"). The user, the password and
-%% the database come from DREAM_POSTGRES_DRIVER_NUMERIC_USER,
-%% DREAM_POSTGRES_DRIVER_NUMERIC_PASSWORD and
-%% DREAM_POSTGRES_DRIVER_NUMERIC_DATABASE. Without the ports, the group runs
-%% on the default test server.
+%% the environment variable DREAM_POSTGRES_DRIVER_PORTS (see
+%% dream_postgres_driver_test_utils:version_pools/1). Without the ports, the
+%% group runs on the default test server.
 
 -compile(export_all).
 
@@ -49,29 +46,12 @@ end_per_suite(_Config) ->
     ok.
 
 init_per_group(versions, Config) ->
-    Pools = case os:getenv("DREAM_POSTGRES_DRIVER_NUMERIC_PORTS") of
-                false ->
-                    [dream_postgres_driver_default];
-                Ports ->
-                    [start_version_pool(list_to_integer(Port))
-                     || Port <- string:lexemes(Ports, ",")]
-            end,
-    [{pools, Pools} | Config];
+    [{pools, dream_postgres_driver_test_utils:version_pools("numeric")} | Config];
 init_per_group(_Group, Config) ->
     Config.
 
 end_per_group(_Group, _Config) ->
     ok.
-
-start_version_pool(Port) ->
-    Pool = list_to_atom("numeric_" ++ integer_to_list(Port)),
-    {ok, _} = dream_postgres_driver_sup:start_child(
-                Pool, #{pool_size => 1,
-                        port => Port,
-                        database => os:getenv("DREAM_POSTGRES_DRIVER_NUMERIC_DATABASE", "dream_test"),
-                        user => os:getenv("DREAM_POSTGRES_DRIVER_NUMERIC_USER", "dream"),
-                        password => os:getenv("DREAM_POSTGRES_DRIVER_NUMERIC_PASSWORD", "dream")}),
-    Pool.
 
 %% fixed values
 
@@ -119,9 +99,11 @@ decode_map_rows(_Config) ->
                  rows("select 2.00::numeric as n",
                       #{decode_opts => [numeric_as_text, return_rows_as_maps]})).
 
+%% a numeric inside a range or a composite does change: see
+%% dream_postgres_driver_type_support_SUITE
 decode_other_types_unchanged(_Config) ->
-    ?assertEqual([{1, 1.5, <<"x">>, {{1.5, 2.5}, {true, false}}}],
-                 text_rows("select 1::int4, 1.5::float8, 'x'::text, '[1.5,2.5)'::numrange")).
+    ?assertEqual([{1, 1.5, <<"x">>, {{1, 3}, {true, false}}}],
+                 text_rows("select 1::int4, 1.5::float8, 'x'::text, '[1,2]'::int4range")).
 
 decode_domain(_Config) ->
     #{command := create} = dream_postgres_driver:query(
