@@ -34,6 +34,9 @@
 
 format_error({parameters, Needed, Given}) ->
     io_lib:format("parameters needed for query not equal to number of arguments ~b != ~b", [Needed, Given]);
+format_error(#{error := statement_changed, column := Column, oid := Oid}) ->
+    io_lib:format("The statement changed after the query cache took it: column ~ts now has the type with oid ~b, "
+                  "which needs another format. Run the query again.", [Column, Oid]);
 format_error(#{error := unknown_oid, oid := Oid}) ->
     io_lib:format("No codec for the type with oid ~b, also after the types were loaded again", [Oid]);
 format_error(#{error := badarg_decoding, reason := non_finite_coordinate, type := Type, column := Column}) ->

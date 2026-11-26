@@ -582,7 +582,8 @@ extended_query(Conn=#conn{socket=Socket,
                                      Conn)
                     catch
                         error:DecodeError=#{error := Tag} when Tag =:= badarg_decoding;
-                                                               Tag =:= unknown_oid ->
+                                                               Tag =:= unknown_oid;
+                                                               Tag =:= statement_changed ->
                             %% a value that the driver cannot decode is an
                             %% error of the query, and the connection stays
                             %% usable
@@ -707,19 +708,38 @@ sync_and_flush(Error, Conn=#conn{socket=Socket, socket_module=SocketModule}) ->
     end.
 
 %% A cached statement changed after the cache took it, for example after
-%% ALTER TABLE: the columns of the portal are not the columns in the cache.
-%% The formats of this bind came from the old columns, so a column can come
-%% as text where its type has a codec (the value is then its text). The
-%% cache forgets the statement, and the next run describes it again. A
-%% change that the server refuses (a bind with a wrong number of formats,
-%% a type with no binary output) also makes the cache forget it, in the
-%% error_response clause.
+%% ALTER TABLE: the columns of the portal (its RowDescription, which comes
+%% before the rows) are not the columns in the cache. The cache forgets the
+%% statement, and the next run describes it again.
+%%
+%% Each value decodes with the type of the portal, not the type in the
+%% cache, so a column that changed to another type of the same size (int8
+%% to float8, timestamp to timestamptz) still decodes right. Only the
+%% format of each column came from the cache. When a column came in the
+%% format that its new type needs, the run goes on. When it did not (a
+%% column of a type with no codec that changed to a type with one comes as
+%% text), no row is decoded, and the query gives the error
+%% #{error := statement_changed, column := Name, oid := Oid}. A bind with
+%% one format code applies it to every column, so a new column of a
+%% statement with one text column comes as text too. A change that the
+%% server refuses at the bind (a format code for each column and another
+%% number of columns, 08P01, or a type with no binary output, 42883) gives
+%% the error of the server. In each case the next run of the query works.
 check_cached_columns(Fields, DecodeOptions, Pool) ->
     case lists:keyfind(cached_statement, 1, DecodeOptions) of
         {cached_statement, Query, ColumnTypes} ->
             case [Oid || #row_description_field{data_type_oid=Oid} <- Fields] of
-                ColumnTypes -> ok;
-                _ -> dream_postgres_driver_query_cache:remove(Pool, Query)
+                ColumnTypes ->
+                    ok;
+                _ ->
+                    dream_postgres_driver_query_cache:remove(Pool, Query),
+                    [error(#{error => statement_changed,
+                             module => dream_postgres_driver_protocol,
+                             column => Name,
+                             oid => Oid})
+                     || #row_description_field{name=Name, data_type_oid=Oid, format=text} <- Fields,
+                        has_codec(pg_types:lookup_type_info(Pool, Oid))],
+                    ok
             end;
         false ->
             ok

@@ -17,7 +17,8 @@
 all() ->
     [column_without_codec, column_with_codec, mixed_row, array_without_codec,
      parameter_without_codec, parameter_without_codec_not_binary, null_parameter_without_codec,
-     table_round_trip, cache_reused, schema_change_new_column, schema_change_text_column].
+     table_round_trip, cache_reused, schema_change_new_column, schema_change_text_column,
+     column_type_changes, codec_less_column_gets_codec, column_count_change_with_text].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(dream_postgres_driver),
@@ -126,6 +127,74 @@ schema_change_text_column(Config) ->
          ?assertMatch({error, {pgsql_error, #{code := <<"42883">>}}},
                       dream_postgres_driver:query(Sql, [], #{pool => Pool})),
          ?assertEqual([{1, <<"test=r/test">>}], rows(Pool, Sql, [])),
+         #{command := drop} = query(Pool, ["drop table ", Table])
+     end || Pool <- pools(Config)].
+
+%% A column type that changes after the cache took the statement, to a type
+%% of the same binary size (8 bytes with another meaning) and of another
+%% size. The cached run must give the value of the new type: the same value
+%% as a fresh describe of the same table gives.
+column_type_changes(Config) ->
+    Changes = [{"int8", "5", "float8", "c::float8"},
+               {"timestamp", "'2020-01-02 03:04:05'", "timestamptz", "c::timestamptz"},
+               {"int8", "1600000000", "timestamp", "to_timestamp(c)::timestamp"},
+               {"float8", "1.5", "int8", "c::int8"},
+               {"int4", "7", "int8", "c::int8"},
+               {"int8", "7", "text", "c::text"},
+               {"int4", "7", "numeric", "c::numeric"},
+               {"text", "'top.a'", "ltree", "c::ltree"}],
+    [begin
+         Table = unique_table(),
+         #{command := create} = query(Pool, ["create table ", Table, " (c ", From, ")"]),
+         #{command := insert} = query(Pool, ["insert into ", Table, " values (", Value, ")"]),
+         Sql = ["select c from ", Table],
+         _ = rows(Pool, Sql, []),
+         _ = rows(Pool, Sql, []),
+         #{command := alter} = query(Pool, ["alter table ", Table, " alter column c type ", To,
+                                            " using ", Using]),
+         Fresh = rows(Pool, [Sql, " where true"], []),
+         Cached = dream_postgres_driver:query(Sql, [], #{pool => Pool}),
+         ct:pal("~p ~s -> ~s: fresh ~p, cached ~p", [Pool, From, To, Fresh, Cached]),
+         ?assertEqual(#{rows => Fresh}, maps:with([rows], Cached)),
+         #{command := drop} = query(Pool, ["drop table ", Table])
+     end || Pool <- pools(Config), {From, Value, To, Using} <- Changes].
+
+%% a column of a type with no codec (text format in the cache) that
+%% changes to a type with a codec: the cached run gets the value as text,
+%% so no row is decoded and the query gives statement_changed; the next
+%% run works
+codec_less_column_gets_codec(Config) ->
+    [begin
+         Table = unique_table(),
+         #{command := create} = query(Pool, ["create table ", Table, " (c aclitem)"]),
+         #{command := insert} = query(Pool, ["insert into ", Table, " values ('test=r/test')"]),
+         Sql = ["select c from ", Table],
+         ?assertEqual([{<<"test=r/test">>}], rows(Pool, Sql, [])),
+         #{command := alter} = query(Pool, ["alter table ", Table, " alter column c type int8 using 1"]),
+         {error, Error} = dream_postgres_driver:query(Sql, [], #{pool => Pool}),
+         ?assertMatch(#{error := statement_changed, column := <<"c">>, oid := 20}, Error),
+         ?assertEqual("The statement changed after the query cache took it: column c now has the type "
+                      "with oid 20, which needs another format. Run the query again.",
+                      lists:flatten(dream_postgres_driver:format_error(Error))),
+         ?assertEqual([{1}], rows(Pool, Sql, [])),
+         #{command := drop} = query(Pool, ["drop table ", Table])
+     end || Pool <- pools(Config)].
+
+%% a statement with one text column that gets another column: the cached
+%% bind has one format code, which the server uses for every column, so
+%% the new int4 column comes as text: statement_changed, and the next run
+%% works
+column_count_change_with_text(Config) ->
+    [begin
+         Table = unique_table(),
+         #{command := create} = query(Pool, ["create table ", Table, " (c aclitem)"]),
+         #{command := insert} = query(Pool, ["insert into ", Table, " values ('test=r/test')"]),
+         Sql = ["select * from ", Table],
+         ?assertEqual([{<<"test=r/test">>}], rows(Pool, Sql, [])),
+         #{command := alter} = query(Pool, ["alter table ", Table, " add column d int4 default 3"]),
+         ?assertMatch({error, #{error := statement_changed, column := <<"d">>, oid := 23}},
+                      dream_postgres_driver:query(Sql, [], #{pool => Pool})),
+         ?assertEqual([{<<"test=r/test">>, 3}], rows(Pool, Sql, [])),
          #{command := drop} = query(Pool, ["drop table ", Table])
      end || Pool <- pools(Config)].
 

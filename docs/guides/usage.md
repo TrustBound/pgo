@@ -72,7 +72,7 @@ A pool can also be a child of the supervisor of your application. `Name` is the 
 
 The type of the pool configuration in `dream_postgres_driver`.
 
-### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L170-L193"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L184-L207"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
 
 ```erlang
 -type pool_config() :: #{host => string(),
@@ -105,7 +105,7 @@ The type of the pool configuration in `dream_postgres_driver`.
 
 The types of the options of a query in `dream_postgres_driver`.
 
-### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L154-L168"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L168-L182"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
 
 ```erlang
 -type decode_fun() :: fun((row(), fields()) -> row()) | undefined.
@@ -180,7 +180,7 @@ A notification comes to the process that called `listen/2` as `{notification, Pi
 ### Run the tests <a href="https://github.com/TrustBound/pgo/blob/1.2.0/scripts/test.sh#L6-L9"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
 
 ```bash
-docker compose up -d
+docker compose up -d --wait
 DREAM_POSTGRES_DRIVER_PORTS=5516,5517,5518,5519 rebar3 ct --cover
 rebar3 cover --verbose
 rebar3 eunit
