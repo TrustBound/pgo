@@ -139,7 +139,7 @@ update(Pool, TypeInfos, Parameters) ->
          "t.typelem, coalesce(r.rngsubtype, 0), ARRAY ("
          "SELECT a.atttypid FROM pg_attribute AS a "
          "WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped "
-         "ORDER BY a.attnum) "
+         "ORDER BY a.attnum), t.typbasetype "
          "FROM pg_type AS t LEFT JOIN pg_range AS r ON r.rngtypid = t.oid "
          "OR (t.typbasetype <> 0 AND r.rngtypid = t.typbasetype) ",
          MultirangeJoin,
@@ -169,7 +169,8 @@ load_and_update_types(Conn, Pool) ->
     try
         case dream_postgres_driver_handler:simple_query(Conn, bootstrap_query(Conn)) of
             {ok, Oids} ->
-                [#type_info{oid=binary_to_integer(Oid),
+                resolve_domains(
+                [{binary_to_integer(BaseType), #type_info{oid=binary_to_integer(Oid),
                             pool=Pool,
                             name=binary:copy(Name),
                             typsend=binary:copy(Send),
@@ -179,8 +180,8 @@ load_and_update_types(Conn, Pool) ->
                             input=binary:copy(Input),
                             elem_oid=binary_to_integer(ArrayOid),
                             base_oid=binary_to_integer(BaseOid),
-                            comp_oids=parse_array_oids(CompOids)}
-                 || [Oid, Name, Send, Receive, Len, Output, Input, ArrayOid, BaseOid, CompOids] <- Oids];
+                            comp_oids=parse_array_oids(CompOids)}}
+                 || [Oid, Name, Send, Receive, Len, Output, Input, ArrayOid, BaseOid, CompOids, BaseType] <- Oids]);
             {error, {dream_postgres_driver_error, PgoError}} ->
                 ?LOG_WARNING("Unable to load type information. query failed with error: ~p", [PgoError]),
                 failed
@@ -191,6 +192,33 @@ load_and_update_types(Conn, Pool) ->
             failed
     after
         dream_postgres_driver_handler:close(Conn)
+    end.
+
+%% A domain has the send function of its base type, but pg_type gives it
+%% no fields (typrelid is 0), and a domain over a domain has no range
+%% subtype in the query. Each domain gets the codec facts of the type at
+%% the end of its chain of base types: the fields of a composite, the
+%% element of an array and the subtype of a range or a multirange. So a
+%% domain over a composite encodes and decodes with the field types of
+%% the composite, also inside an array and through a domain over a domain.
+resolve_domains(Types) ->
+    ByOid = maps:from_list([{Oid, Type} || Type = {_, #type_info{oid=Oid}} <- Types]),
+    [case BaseType of
+         0 ->
+             TypeInfo;
+         _ ->
+             #type_info{comp_oids=CompOids, elem_oid=ElemOid, base_oid=RangeBase} =
+                 root_type(BaseType, ByOid, TypeInfo),
+             TypeInfo#type_info{comp_oids=CompOids, elem_oid=ElemOid, base_oid=RangeBase}
+     end || {BaseType, TypeInfo} <- Types].
+
+%% the type at the end of the chain of base types; Default when a base is
+%% not in the result
+root_type(Oid, ByOid, Default) ->
+    case maps:find(Oid, ByOid) of
+        {ok, {0, TypeInfo}} -> TypeInfo;
+        {ok, {BaseType, _}} -> root_type(BaseType, ByOid, Default);
+        error -> Default
     end.
 
 parse_array_oids(null) ->

@@ -54,7 +54,7 @@ groups() ->
                      random_numrange, random_nummultirange, random_composite,
                      random_numrange_array, random_anonymous_record,
                      random_numeric_array_encode, random_non_decimal_encode,
-                     random_hstore]}].
+                     random_hstore, random_domain_over_composite, domains_over_enum_and_range]}].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(dream_postgres_driver),
@@ -105,10 +105,19 @@ prepare(Pool) ->
                 "create extension if not exists ltree",
                 "drop type if exists support_outer, support_pair, support_price cascade",
                 "drop domain if exists support_embedding, support_price_range cascade",
+                "drop type if exists support_street, support_address, support_feeling cascade",
+                "create type support_street as (line1 text, num numeric)",
+                "create type support_address as (street support_street, city text, zip int4, tags text[])",
+                "create domain support_home as support_address check (value is null or (value).city is not null)",
+                "create domain support_home_again as support_home",
+                "create type support_feeling as enum ('calm', 'glad')",
+                "create domain support_feeling_d as support_feeling",
+                "create domain support_feeling_dd as support_feeling_d",
                 "create type support_pair as (a numeric, b numeric(1000,20), c text, r numrange)",
                 "create type support_outer as (p support_pair, n numeric[])",
                 "create domain support_embedding as vector(3)",
-                "create domain support_price_range as numrange"]],
+                "create domain support_price_range as numrange",
+                "create domain support_price_range_again as support_price_range"]],
     ok = dream_postgres_driver_test_utils:reload_types(Pool).
 
 ok(#{command := _}) ->
@@ -682,6 +691,37 @@ hstore_quote(Text) ->
     Escaped = binary:replace(binary:replace(Text, <<"\\">>, <<"\\\\">>, [global]),
                              <<"\"">>, <<"\\\"">>, [global]),
     ["\"", Escaped, "\""].
+
+%% a domain over a composite with a nested composite, NULL fields and a
+%% CHECK, a domain over that domain, and an array of the domain
+random_domain_over_composite(Config) ->
+    seed(Config, {43, 44, 45}),
+    Expressions = [["row(", case rand:uniform(5) of
+                                1 -> "null";
+                                _ -> ["row(", random_text_or_null(), ", ", random_numeric_or_null(), ")"]
+                            end, ", ", quote(short_label()), ", ",
+                    case rand:uniform(4) of 1 -> "null"; _ -> integer_to_list(rand:uniform(99999)) end,
+                    ", array[", random_text_or_null(), ", ", random_text_or_null(), "]::text[])::support_address"]
+                   || _ <- seq()],
+    round_trips(Config, "support_home", Expressions, none, ?TEXT),
+    round_trips(Config, "support_home_again", lists:sublist(Expressions, 250), none, ?TEXT),
+    Arrays = [["array[", lists:join(", ", [["(", E, ")::support_home"], "null"]), "]"]
+              || E <- lists:sublist(Expressions, 250)],
+    round_trips(Config, "support_home[]", Arrays, none, ?TEXT),
+    %% the CHECK of the domain runs on a parameter
+    [?assertMatch({error, {pgsql_error, #{code := <<"23514">>}}},
+                  query(Pool, "select $1::support_home", [{null, null, 1, null}], #{}))
+     || Pool <- ?config(pools, Config)],
+    ok.
+
+domains_over_enum_and_range(Config) ->
+    round_trips(Config, "support_feeling_dd", ["'calm'", "'glad'"], [<<"calm">>, <<"glad">>]),
+    round_trips(Config, "support_feeling_dd[]", ["array['calm', null]::support_feeling_dd[]"],
+                [[<<"calm">>, null]]),
+    round_trips(Config, "support_price_range_again",
+                ["numrange(1.50, 2.000)", "'empty'", "numrange(null, 3)"],
+                [{{<<"1.50">>, <<"2.000">>}, {true, false}}, empty, {{unbound, <<"3">>}, {false, false}}],
+                ?TEXT).
 
 %% the round trip
 
