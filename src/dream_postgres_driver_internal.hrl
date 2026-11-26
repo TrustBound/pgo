@@ -8,7 +8,10 @@
                trace_attributes :: [{unicode:unicode_binary(), unicode:unicode_binary() | integer()}],
                include_statement_span_attribute :: boolean(),
                decode_opts :: [],
-               extra :: term()}).
+               extra :: term(),
+               %% the named prepared statements of the connection, or
+               %% undefined with the pool setting prepared_statements => false
+               statements :: dream_postgres_driver_statements:cache() | undefined}).
 
 % Backend messages
 -type oid() :: pos_integer().

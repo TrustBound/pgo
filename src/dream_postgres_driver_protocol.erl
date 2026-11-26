@@ -10,6 +10,7 @@
          encode_password_message/1,
          encode_query_message/1,
          encode_parse_message/3,
+         encode_close_message/2,
          encode_bind_message/5,
          encode_describe_message/2,
          encode_execute_message/2,
@@ -34,9 +35,6 @@
 
 format_error({parameters, Needed, Given}) ->
     io_lib:format("parameters needed for query not equal to number of arguments ~b != ~b", [Needed, Given]);
-format_error(#{error := statement_changed, column := Column, oid := Oid}) ->
-    io_lib:format("The statement changed after the query cache took it: column ~ts now has the type with oid ~b, "
-                  "which needs another format. Run the query again.", [Column, Oid]);
 format_error(#{error := unknown_oid, oid := Oid}) ->
     io_lib:format("No codec for the type with oid ~b, also after the types were loaded again", [Oid]);
 format_error(#{error := badarg_decoding, reason := non_finite_coordinate, type := Type, column := Column}) ->
@@ -289,6 +287,18 @@ bind_requires_statement_description([_OtherParam | Tail]) ->
 %%--------------------------------------------------------------------
 %% @doc Encode a describe message.
 %%
+%%--------------------------------------------------------------------
+%% @doc Encode a close message of a prepared statement or a portal.
+%%
+-spec encode_close_message(portal | statement, iodata()) -> iolist().
+encode_close_message(PortalOrStatement, Name) ->
+    MessageLen = iolist_size(Name) + 6,
+    WhatByte = case PortalOrStatement of
+        portal -> $P;
+        statement -> $S
+    end,
+    [<<$C, MessageLen:32/integer, WhatByte>>, Name, <<0>>].
+
 -spec encode_describe_message(portal | statement, iodata()) -> iolist().
 encode_describe_message(PortalOrStatement, Name) ->
     MessageLen = iolist_size(Name) + 6,

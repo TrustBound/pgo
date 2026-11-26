@@ -16,6 +16,7 @@ What is different from pgo:
   * `ltree`, `lquery` and `ltxtquery` are binaries with the text of the value.
 * `hstore` with a `null` value. pg_hstore could not send it. `dream_postgres_driver_type_hstore` sends it as the length -1.
 * Extensions in any schema. The type query reads the name of each type function from `pg_proc`, without the schema, so the codec of an extension type works also when its schema is not in the `search_path`.
+* Named prepared statements. Each connection prepares a query one time under a name and binds the name in later runs, in one round trip. After a schema change the server refuses the old statement before it runs (`0A000`), and outside a transaction the driver prepares it again and runs the query one more time. Inside a transaction the query gives the `0A000` error, which aborts the transaction. Each connection keeps at most `statement_cache_size` statements (512 by default). For a pooler in transaction mode, set `prepared_statements => false`: each query then asks for its description first.
 * Types with no codec. A result column of a type with no codec, such as an extension type or `aclitem`, comes in text format: its value is a binary with the text of the server, as `value::text` gives it. The driver picks the format of each column from its type at the bind, and the other columns stay binary. A binary for a parameter of such a type goes in text format, and the server reads it with the input function of the type.
 * A type with no codec. When a query meets an oid that is not in the type map of the pool, such as a type made after the pool started, the driver loads the types again one time for that query. When the oid is still unknown after that, the query returns `{error, #{error := unknown_oid, oid := Oid}}`. A `NULL` of such a type needs no codec. The reload uses a new connection, so it cannot see a type that an open transaction made.
 * Geometric values that are not finite. An Erlang float cannot hold `NaN` or an infinity. A `point`, `line`, `lseg`, `box`, `path`, `polygon` or `circle` with such a coordinate gives `{error, #{error := badarg_decoding, reason := non_finite_coordinate, type := Name, column := Column}}`, and the connection stays usable. Before, the caller crashed.
@@ -130,7 +131,7 @@ Then run a query, or a transaction:
 
 The pool configuration holds the PostgreSQL connection settings, the settings of the pool, such as its size, and the defaults of the options of a query:
 
-### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L189-L212"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-pool-configuration-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L170-L198"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-pool-configuration-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
 
 ```erlang
 -type pool_config() :: #{host => string(),
@@ -149,6 +150,11 @@ The pool configuration holds the PostgreSQL connection settings, the settings of
                          %% gen_tcp socket options
                          socket_options => [gen_tcp:connect_option()],
 
+                         %% named prepared statements (true by default), and
+                         %% the most that each connection keeps (512)
+                         prepared_statements => boolean(),
+                         statement_cache_size => pos_integer(),
+
                          %% defaults for options used at query time
                          queue => boolean(),
                          trace => boolean(),
@@ -161,7 +167,7 @@ The pool configuration holds the PostgreSQL connection settings, the settings of
 
 A query takes its options in the third argument of `dream_postgres_driver:query/3`:
 
-### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L173-L187"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-options-of-a-query-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L154-L168"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-options-of-a-query-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
 
 ```erlang
 -type decode_fun() :: fun((row(), fields()) -> row()) | undefined.

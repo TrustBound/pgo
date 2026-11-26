@@ -23,16 +23,6 @@
 %%%   the driver cannot decode a value of the result (`decoding_error()').</li>
 %%% <li>`#{error := unknown_oid, oid := Oid}': a parameter or a column of a
 %%%   type with no codec (`unknown_oid_error()').</li>
-%%% <li>`#{error := statement_changed, column := Name, oid := Oid}': a
-%%%   column of a cached statement changed to a type that needs another
-%%%   format, for example from a type with no codec to one with a codec. No
-%%%   row is decoded, the cache forgets the statement, and the next run of
-%%%   the query works (`statement_changed_error()').
-%%%   The statement ran before the driver saw the change: an INSERT, an
-%%%   UPDATE or a DELETE made its change. Outside a transaction that change
-%%%   is committed. Inside a transaction, the transaction stays open and
-%%%   usable, and the change is part of it. Do not run such a statement
-%%%   again only because of this error, or it writes two times.</li>
 %%% <li>`{dream_postgres_driver_protocol, {parameters, Expected, Given}}':
 %%%   the number of parameters is wrong.</li>
 %%% <li>`{socket_error, Reason}': a send or a receive on the socket of the
@@ -104,7 +94,6 @@
               error/0,
               decoding_error/0,
               connect_error/0,
-              statement_changed_error/0,
               unknown_oid_error/0,
               pool/0,
               row/0,
@@ -122,7 +111,6 @@
                  | {encode_failed, binary(), {error | exit | throw, term()}}
                  | decoding_error()
                  | unknown_oid_error()
-                 | statement_changed_error()
                  | {dream_postgres_driver_protocol, {parameters, non_neg_integer(), non_neg_integer()}}
                  | {socket_error, term()}
                  | {protocol_error, term()}
@@ -159,13 +147,6 @@
                                oid := pg_types:oid(),
                                column => binary() | atom()}.
 
-%% A column of a cached statement that changed to a type that needs another
-%% format. The query cache forgets the statement.
--type statement_changed_error() :: #{error := statement_changed,
-                                     module := module(),
-                                     column := binary() | atom(),
-                                     oid := pg_types:oid()}.
-
 -type pool() :: atom().
 
 -type row() :: tuple() | map().
@@ -201,6 +182,11 @@
 
                          %% gen_tcp socket options
                          socket_options => [gen_tcp:connect_option()],
+
+                         %% named prepared statements (true by default), and
+                         %% the most that each connection keeps (512)
+                         prepared_statements => boolean(),
+                         statement_cache_size => pos_integer(),
 
                          %% defaults for options used at query time
                          queue => boolean(),

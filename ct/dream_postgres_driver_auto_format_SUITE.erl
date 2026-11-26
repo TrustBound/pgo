@@ -2,9 +2,8 @@
 
 %% The format of each result column and parameter comes from its type: a
 %% type with a codec is binary, a type with none (aclitem, or an extension
-%% type that no codec knows) is text, with no option. The query cache keeps
-%% the types of a statement, so a second run needs no describe, and it
-%% forgets a statement that changed. The tests run on each server of
+%% type that no codec knows) is text, with no option. A prepared statement
+%% keeps its types, so a second run needs no describe. The tests run on each server of
 %% DREAM_POSTGRES_DRIVER_PORTS (see
 %% dream_postgres_driver_test_utils:version_pools/1), or on the default
 %% test server.
@@ -18,8 +17,7 @@ all() ->
     [column_without_codec, column_with_codec, mixed_row, array_without_codec,
      parameter_without_codec, parameter_without_codec_not_binary, null_parameter_without_codec,
      table_round_trip, cache_reused, schema_change_new_column, schema_change_text_column,
-     column_type_changes, codec_less_column_gets_codec, column_count_change_with_text,
-     statement_changed_after_insert, statement_changed_in_transaction].
+     column_type_changes, codec_less_column_gets_codec, column_count_change_with_text].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(dream_postgres_driver),
@@ -97,8 +95,8 @@ cache_reused(Config) ->
          ?assertEqual({1, 0}, {Reloads1, Reloads2})
      end || Pool <- pools(Config)].
 
-%% a column added after the cache took the statement: the run gets both
-%% columns, and the cache forgets the statement
+%% a column added after the statement was prepared: the run gets both
+%% columns
 schema_change_new_column(Config) ->
     [begin
          Table = unique_table(),
@@ -108,14 +106,12 @@ schema_change_new_column(Config) ->
          ?assertEqual([{1}], rows(Pool, Sql, [])),
          #{command := alter} = query(Pool, ["alter table ", Table, " add column b int8 default 2"]),
          ?assertEqual([{1, 2}], rows(Pool, Sql, [])),
-         {Describes, _, Rows} = counted(fun() -> rows(Pool, Sql, []) end),
-         ?assertEqual({2, [{1, 2}]}, {Describes, Rows}),
          #{command := drop} = query(Pool, ["drop table ", Table])
      end || Pool <- pools(Config)].
 
-%% a column of a type with no codec added after the cache took the
-%% statement: the cached bind asks for binary, the server refuses it once
-%% (42883), the cache forgets the statement, and the next run has it as text
+%% a column of a type with no codec added after the statement was
+%% prepared: the server refuses the stale statement before it runs, and the
+%% driver prepares it again, with the column as text
 schema_change_text_column(Config) ->
     [begin
          Table = unique_table(),
@@ -125,8 +121,6 @@ schema_change_text_column(Config) ->
          ?assertEqual([{1}], rows(Pool, Sql, [])),
          #{command := alter} = query(Pool, ["alter table ", Table,
                                             " add column b aclitem default 'test=r/test'"]),
-         ?assertMatch({error, {pgsql_error, #{code := <<"42883">>}}},
-                      dream_postgres_driver:query(Sql, [], #{pool => Pool})),
          ?assertEqual([{1, <<"test=r/test">>}], rows(Pool, Sql, [])),
          #{command := drop} = query(Pool, ["drop table ", Table])
      end || Pool <- pools(Config)].
@@ -160,10 +154,8 @@ column_type_changes(Config) ->
          #{command := drop} = query(Pool, ["drop table ", Table])
      end || Pool <- pools(Config), {From, Value, To, Using} <- Changes].
 
-%% a column of a type with no codec (text format in the cache) that
-%% changes to a type with a codec: the cached run gets the value as text,
-%% so no row is decoded and the query gives statement_changed; the next
-%% run works
+%% a column of a type with no codec (text format) that changes to a type
+%% with a codec: the run after the change gives the new value
 codec_less_column_gets_codec(Config) ->
     [begin
          Table = unique_table(),
@@ -172,19 +164,11 @@ codec_less_column_gets_codec(Config) ->
          Sql = ["select c from ", Table],
          ?assertEqual([{<<"test=r/test">>}], rows(Pool, Sql, [])),
          #{command := alter} = query(Pool, ["alter table ", Table, " alter column c type int8 using 1"]),
-         {error, Error} = dream_postgres_driver:query(Sql, [], #{pool => Pool}),
-         ?assertMatch(#{error := statement_changed, column := <<"c">>, oid := 20}, Error),
-         ?assertEqual("The statement changed after the query cache took it: column c now has the type "
-                      "with oid 20, which needs another format. Run the query again.",
-                      lists:flatten(dream_postgres_driver:format_error(Error))),
          ?assertEqual([{1}], rows(Pool, Sql, [])),
          #{command := drop} = query(Pool, ["drop table ", Table])
      end || Pool <- pools(Config)].
 
-%% a statement with one text column that gets another column: the cached
-%% bind has one format code, which the server uses for every column, so
-%% the new int4 column comes as text: statement_changed, and the next run
-%% works
+%% a statement with one text column that gets another column
 column_count_change_with_text(Config) ->
     [begin
          Table = unique_table(),
@@ -193,52 +177,9 @@ column_count_change_with_text(Config) ->
          Sql = ["select * from ", Table],
          ?assertEqual([{<<"test=r/test">>}], rows(Pool, Sql, [])),
          #{command := alter} = query(Pool, ["alter table ", Table, " add column d int4 default 3"]),
-         ?assertMatch({error, #{error := statement_changed, column := <<"d">>, oid := 23}},
-                      dream_postgres_driver:query(Sql, [], #{pool => Pool})),
          ?assertEqual([{<<"test=r/test">>, 3}], rows(Pool, Sql, [])),
          #{command := drop} = query(Pool, ["drop table ", Table])
      end || Pool <- pools(Config)].
-
-%% statement_changed comes after the statement ran: the row of an
-%% INSERT ... RETURNING stays in the table
-statement_changed_after_insert(Config) ->
-    [begin
-         {Table, Sql} = returning_after_change(Pool),
-         ?assertMatch({error, #{error := statement_changed, column := <<"w">>}},
-                      dream_postgres_driver:query(Sql, [], #{pool => Pool})),
-         ?assertEqual([{2}], rows(Pool, ["select count(*) from ", Table], [])),
-         #{command := drop} = query(Pool, ["drop table ", Table])
-     end || Pool <- pools(Config)].
-
-%% inside a transaction, the transaction stays open and usable after
-%% statement_changed, and the row is part of it
-statement_changed_in_transaction(Config) ->
-    [begin
-         {Table, Sql} = returning_after_change(Pool),
-         Count = dream_postgres_driver:transaction(
-                   Pool,
-                   fun() ->
-                           {error, #{error := statement_changed}} = dream_postgres_driver:query(Sql, [], #{}),
-                           #{rows := [{N}]} = dream_postgres_driver:query(["select count(*) from ", Table], [], #{}),
-                           N
-                   end, #{}),
-         ?assertEqual(2, Count),
-         ?assertEqual([{2}], rows(Pool, ["select count(*) from ", Table], [])),
-         #{command := drop} = query(Pool, ["drop table ", Table])
-     end || Pool <- pools(Config)].
-
-%% a table and an INSERT ... RETURNING that the cache took with a column of
-%% a type with no codec, which then changed to int8
-returning_after_change(Pool) ->
-    Table = unique_table(),
-    #{command := create} = query(Pool, ["create table ", Table,
-                                        " (v int4, w aclitem default 'test=r/test')"]),
-    Sql = ["insert into ", Table, " (v) values (1) returning w"],
-    ?assertEqual([{<<"test=r/test">>}], rows(Pool, Sql, [])),
-    #{command := alter} = query(Pool, ["alter table ", Table, " alter column w drop default"]),
-    #{command := alter} = query(Pool, ["alter table ", Table, " alter column w type int8 using 1"]),
-    #{command := alter} = query(Pool, ["alter table ", Table, " alter column w set default 5"]),
-    {Table, Sql}.
 
 %% helpers
 

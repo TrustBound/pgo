@@ -363,7 +363,7 @@ unknown_oid_parameter(_Config) ->
 %% a NULL needs no codec
 unknown_oid_null_parameter(_Config) ->
     reset_reloads(),
-    ?assertEqual([{true}], rows("select $1::pg_node_tree is null", [null])),
+    ?assertEqual([{true}], rows("select $1::pg_node_tree is null as null_tree", [null])),
     ?assertEqual(1, reloads()).
 
 %% A type made while a load of the types is running: the load read pg_type

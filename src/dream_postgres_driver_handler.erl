@@ -54,9 +54,8 @@ resolve_password(Options) ->
 % pgsql extended query states.
 %% -type extended_query_mode() :: all | batch | {cursor, non_neg_integer()}.
 -type extended_query_loop_state() ::
-        % expect parse_complete message
-        parse_complete
-    |   {parse_complete_with_params, iodata(), [any()]}
+        % expect parse_complete, then the description of the statement
+        {parse_complete_with_params, iodata(), [any()]}
         % expect parameter_description
     |   {parameter_description_with_params, iodata(), [any()]}
         % expect row_description or no_data, then send the bind
@@ -94,10 +93,12 @@ ping(Conn=#conn{socket=Socket,
 
 close(undefined) ->
     ok;
-close(#conn{socket=Socket,
-            socket_module=ssl}) ->
+close(Conn=#conn{socket=Socket,
+                 socket_module=ssl}) ->
+    ok = dream_postgres_driver_statements:delete(Conn#conn.statements),
     ssl:shutdown(Socket, read_write);
-close(#conn{socket=Socket}) ->
+close(Conn=#conn{socket=Socket}) ->
+    ok = dream_postgres_driver_statements:delete(Conn#conn.statements),
     unlink(Socket),
     exit(Socket, shutdown).
 
@@ -151,8 +152,9 @@ open(Pool, PoolConfig) ->
                     %% tries again, so it must not keep the socket.
                     _ = gen_tcp:close(Socket),
                     SetupError;
-                Result ->
-                    Result
+                {ok, Ready} ->
+                    %% the statement cache of a connection that works
+                    {ok, Ready#conn{statements=statement_cache(PoolConfig)}}
             end;
         {error, ConnectReason} ->
             {error, {socket_error, ConnectReason}}
@@ -161,6 +163,15 @@ open(Pool, PoolConfig) ->
 %%--------------------------------------------------------------------
 %% @doc Setup the connection, handling the authentication handshake.
 %%
+%% A new, empty cache of named prepared statements, or undefined with the
+%% pool setting prepared_statements => false (for a pooler in transaction
+%% mode, which cannot keep a named statement).
+statement_cache(PoolConfig) ->
+    case maps:get(prepared_statements, PoolConfig, true) of
+        true -> dream_postgres_driver_statements:new(maps:get(statement_cache_size, PoolConfig, undefined));
+        false -> undefined
+    end.
+
 setup(Conn, Options) ->
     case maps:get(ssl, Options, undefined) of
         false ->
@@ -538,42 +549,66 @@ process_active_data(PartialHeader, Conn=#conn{socket=Socket,
 
 
 -spec extended_query(#conn{}, iodata(), list(), dream_postgres_driver:decode_opts(), any(), list()) -> dream_postgres_driver:result().
-extended_query(Conn=#conn{socket=Socket,
-                          socket_module=SocketModule,
-                          pool=Pool}, Query, Parameters, DecodeOptions, PerRowFun, Acc0) ->
+extended_query(Conn, Query, Parameters, DecodeOptions, PerRowFun, Acc0) ->
+    case extended_query_once(Conn, Query, Parameters, DecodeOptions, PerRowFun, Acc0) of
+        {prepare_again, _Error} ->
+            %% the server refused the bind of a cached statement (0A000 or
+            %% 26000) before it ran, outside a transaction: the cache forgot
+            %% it, and this run prepares the statement again
+            case extended_query_once(Conn, Query, Parameters, DecodeOptions, PerRowFun, Acc0) of
+                {prepare_again, Error} -> Error;
+                Result -> Result
+            end;
+        Result ->
+            Result
+    end.
+
+%% One run of a query. With named statements (the default), a query that
+%% the cache of the connection has binds its name, with the formats of its
+%% cached types, in one round trip. Another query is parsed under a new
+%% name and described first (Parse, Describe, Flush), then bound; the cache
+%% keeps it. With prepared_statements => false, each query is parsed as
+%% the unnamed statement and described first, so the formats always come
+%% from the current types, at the cost of a round trip.
+extended_query_once(Conn=#conn{socket=Socket,
+                               socket_module=SocketModule,
+                               statements=Statements}, Query, Parameters, DecodeOptions, PerRowFun, Acc0) ->
     _ = setopts(SocketModule, Socket, [{active, false}]),
-    %% A query asks the server to describe its statement the first time
-    %% (Parse, Describe, Flush, then the bind after the answer). The query
-    %% cache keeps the parameter types and the column types of the
-    %% description. From then on the query sends Parse with those parameter
-    %% types, and the bind, in one round trip. See bind_formats/1 for the
-    %% format of each column, and check_cached_columns/3 for a statement
-    %% that changed since the cache took it.
-    PacketT = case dream_postgres_driver_query_cache:lookup(Pool, Query) of
-                  {ParameterTypes, ColumnTypes, NoCodec} ->
-                      ParseMessage = dream_postgres_driver_protocol:encode_parse_message("", Query, ParameterTypes),
+    Sql = iolist_to_binary(Query),
+    Closes = case Statements of
+                 undefined -> [];
+                 _ -> dream_postgres_driver_statements:pending_closes(Statements)
+             end,
+    CloseMessages = [dream_postgres_driver_protocol:encode_close_message(statement, Name) || Name <- Closes],
+    PacketT = case cached_statement(Statements, Sql) of
+                  {Name, ParameterTypes, ColumnTypes, NoCodec} ->
                       TypeInfos = cached_type_infos(Conn, ParameterTypes ++ ColumnTypes, NoCodec),
                       {ParameterInfos, ColumnInfos} = lists:split(length(ParameterTypes), TypeInfos),
-                      case encode_bind_describe_execute(Conn, Parameters, ParameterTypes, ParameterInfos,
+                      case encode_bind_describe_execute(Conn, Name, Parameters, ParameterTypes, ParameterInfos,
                                                         bind_formats(ColumnInfos)) of
                           {ok, BindExecute} ->
-                              {ok, [ParseMessage, BindExecute], parse_complete,
-                               [no_reload_types, {cached_statement, Query, ColumnTypes} | DecodeOptions]};
+                              {ok, [CloseMessages, BindExecute], bind_complete,
+                               [no_reload_types, {named_statement, Sql} | DecodeOptions]};
                           {_, _} = Error ->
                               Error
                       end;
                   not_found ->
-                      ParseMessage = dream_postgres_driver_protocol:encode_parse_message("", Query, []),
-                      DescribeStatementMessage = dream_postgres_driver_protocol:encode_describe_message(statement, ""),
+                      Name = case Statements of
+                                 undefined -> <<>>;
+                                 _ -> dream_postgres_driver_statements:next_name(Statements)
+                             end,
+                      ParseMessage = dream_postgres_driver_protocol:encode_parse_message(Name, Query, []),
+                      DescribeStatementMessage = dream_postgres_driver_protocol:encode_describe_message(statement, Name),
                       FlushMessage = dream_postgres_driver_protocol:encode_flush_message(),
                       LoopState0 = {parse_complete_with_params, Query, Parameters},
-                      {ok, [ParseMessage, DescribeStatementMessage, FlushMessage], LoopState0,
-                       DecodeOptions}
+                      {ok, [CloseMessages, ParseMessage, DescribeStatementMessage, FlushMessage], LoopState0,
+                       [{statement_name, Name, Sql} | DecodeOptions]}
               end,
     Result = case PacketT of
         {ok, SinglePacket, LoopState, LoopDecodeOptions} ->
             case send(SocketModule, Socket, SinglePacket) of
                 ok ->
+                    closes_sent(Statements, Closes),
                     try
                         receive_loop(LoopState,
                                      PerRowFun,
@@ -582,8 +617,7 @@ extended_query(Conn=#conn{socket=Socket,
                                      Conn)
                     catch
                         error:DecodeError=#{error := Tag} when Tag =:= badarg_decoding;
-                                                               Tag =:= unknown_oid;
-                                                               Tag =:= statement_changed ->
+                                                               Tag =:= unknown_oid ->
                             %% a value that the driver cannot decode is an
                             %% error of the query, and the connection stays
                             %% usable
@@ -604,6 +638,16 @@ extended_query(Conn=#conn{socket=Socket,
 
     Result.
 
+cached_statement(undefined, _Sql) ->
+    not_found;
+cached_statement(Statements, Sql) ->
+    dream_postgres_driver_statements:lookup(Statements, Sql).
+
+closes_sent(undefined, _Closes) ->
+    ok;
+closes_sent(Statements, Closes) ->
+    dream_postgres_driver_statements:closes_sent(Statements, Closes).
+
 setopts(_, closed, _) ->
     ok;
 setopts(gen_tcp, Socket, Options) ->
@@ -611,15 +655,15 @@ setopts(gen_tcp, Socket, Options) ->
 setopts(ssl, Socket, Options) ->
     _ = ssl:setopts(Socket, Options).
 
--spec encode_bind_describe_execute(dream_postgres_driver_pool:conn(), [any()], [oid()],
+-spec encode_bind_describe_execute(dream_postgres_driver_pool:conn(), iodata(), [any()], [oid()],
                                    [#type_info{} | {unknown_oid, oid()}], all_binary | [text | binary])
                                   -> {ok, iodata()} | {term(), any()}.
-encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes, TypeInfos, ResultFormats) ->
+encode_bind_describe_execute(Conn, StatementName, Parameters, ParameterDataTypes, TypeInfos, ResultFormats) ->
     DescribeMessage = dream_postgres_driver_protocol:encode_describe_message(portal, ""),
     ExecuteMessage = dream_postgres_driver_protocol:encode_execute_message("", 0),
     SyncOrFlushMessage = dream_postgres_driver_protocol:encode_sync_message(),
     try
-        BindMessage = dream_postgres_driver_protocol:encode_bind_message(Conn, "", "", Parameters,
+        BindMessage = dream_postgres_driver_protocol:encode_bind_message(Conn, "", StatementName, Parameters,
                                                                         ParameterDataTypes, TypeInfos,
                                                                         ResultFormats),
         SinglePacket = [BindMessage, DescribeMessage, ExecuteMessage, SyncOrFlushMessage],
@@ -679,16 +723,23 @@ cached_type_infos(Conn, Types, NoCodec) ->
 %% description of the statement. The types of the parameters and of the
 %% columns are looked up together, so the query loads the types again at
 %% most one time. The cache then keeps both lists of types.
-bind_after_description(Conn=#conn{pool=Pool, socket=Socket, socket_module=SocketModule},
+bind_after_description(Conn=#conn{socket=Socket, socket_module=SocketModule, statements=Statements},
                        Query, Parameters, ParameterTypes, ColumnTypes,
                        DecodeFun, Acc0, DecodeOptions) ->
+    {statement_name, Name, Sql} = lists:keyfind(statement_name, 1, DecodeOptions),
     TypeInfos = dream_postgres_driver_protocol:lookup_type_infos(Conn, ParameterTypes ++ ColumnTypes, true),
     {ParameterInfos, ColumnInfos} = lists:split(length(ParameterTypes), TypeInfos),
-    case encode_bind_describe_execute(Conn, Parameters, ParameterTypes, ParameterInfos,
+    _ = Query,
+    case Statements of
+        undefined ->
+            ok;
+        _ ->
+            NoCodec = [Oid || {unknown_oid, Oid} <- TypeInfos],
+            dream_postgres_driver_statements:insert(Statements, Sql, Name, ParameterTypes, ColumnTypes, NoCodec)
+    end,
+    case encode_bind_describe_execute(Conn, Name, Parameters, ParameterTypes, ParameterInfos,
                                       bind_formats(ColumnInfos)) of
         {ok, SinglePacket} ->
-            NoCodec = [Oid || {unknown_oid, Oid} <- TypeInfos],
-            dream_postgres_driver_query_cache:insert(Pool, Query, {ParameterTypes, ColumnTypes, NoCodec}),
             case send(SocketModule, Socket, SinglePacket) of
                 ok ->
                     receive_loop(bind_complete, DecodeFun, Acc0, [no_reload_types | DecodeOptions], Conn);
@@ -707,55 +758,8 @@ sync_and_flush(Error, Conn=#conn{socket=Socket, socket_module=SocketModule}) ->
         {error, _} = SendSyncPacketError -> SendSyncPacketError
     end.
 
-%% A cached statement changed after the cache took it, for example after
-%% ALTER TABLE: the columns of the portal (its RowDescription, which comes
-%% before the rows) are not the columns in the cache. The cache forgets the
-%% statement, and the next run describes it again.
-%%
-%% Each value decodes with the type of the portal, not the type in the
-%% cache, so a column that changed to another type of the same size (int8
-%% to float8, timestamp to timestamptz) still decodes right. Only the
-%% format of each column came from the cache. When a column came in the
-%% format that its new type needs, the run goes on. When it did not (a
-%% column of a type with no codec that changed to a type with one comes as
-%% text), no row is decoded, and the query gives the error
-%% #{error := statement_changed, column := Name, oid := Oid}. The
-%% statement ran (the rows come after the execute), so its change stays:
-%% committed outside a transaction, part of the open transaction inside
-%% one, which the server does not abort. A bind with
-%% one format code applies it to every column, so a new column of a
-%% statement with one text column comes as text too. A change that the
-%% server refuses at the bind (a format code for each column and another
-%% number of columns, 08P01, or a type with no binary output, 42883) gives
-%% the error of the server. In each case the next run of the query works.
-check_cached_columns(Fields, DecodeOptions, Pool) ->
-    case lists:keyfind(cached_statement, 1, DecodeOptions) of
-        {cached_statement, Query, ColumnTypes} ->
-            case [Oid || #row_description_field{data_type_oid=Oid} <- Fields] of
-                ColumnTypes ->
-                    ok;
-                _ ->
-                    dream_postgres_driver_query_cache:remove(Pool, Query),
-                    [error(#{error => statement_changed,
-                             module => dream_postgres_driver_protocol,
-                             column => Name,
-                             oid => Oid})
-                     || #row_description_field{name=Name, data_type_oid=Oid, format=text} <- Fields,
-                        has_codec(pg_types:lookup_type_info(Pool, Oid))],
-                    ok
-            end;
-        false ->
-            ok
-    end.
-
-forget_cached_statement(DecodeOptions, Pool) ->
-    case lists:keyfind(cached_statement, 1, DecodeOptions) of
-        {cached_statement, Query, _} -> dream_postgres_driver_query_cache:remove(Pool, Query);
-        false -> ok
-    end.
-
 -spec receive_loop(extended_query_loop_state(), dream_postgres_driver:decode_fun(), list(), list(), dream_postgres_driver:conn())
-                  -> dream_postgres_driver:result().
+                  -> dream_postgres_driver:result() | {prepare_again, {error, term()}}.
 receive_loop(LoopState, DecodeFun, Acc0, DecodeOptions, Conn=#conn{socket=Socket,
                                                                    socket_module=SocketModule}) ->
     case receive_message(SocketModule, Socket, Conn, DecodeOptions) of
@@ -771,8 +775,9 @@ receive_loop0(#parameter_status{name=Name, value=Value}, LoopState, DecodeFun, A
     %% to `query`
     gen_statem:cast(Pid, {set_parameter, Name, Value}),
     receive_loop(LoopState, DecodeFun, Acc0, DecodeOptions, Conn#conn{parameters=Parameters#{Name => Value}});
-receive_loop0(#parse_complete{}, parse_complete, DecodeFun, Acc0, DecodeOptions, Conn) ->
-    receive_loop(bind_complete, DecodeFun, Acc0, DecodeOptions, Conn);
+%% the answer to the close of a statement that left the cache
+receive_loop0(#close_complete{}, LoopState, DecodeFun, Acc0, DecodeOptions, Conn) ->
+    receive_loop(LoopState, DecodeFun, Acc0, DecodeOptions, Conn);
 
 %% Path where we ask the backend about what it expects.
 %% We ignore row descriptions sent before bind as the format codes are null.
@@ -803,7 +808,6 @@ receive_loop0(#bind_complete{}, bind_complete, DecodeFun, Acc0, DecodeOptions, C
 receive_loop0(#no_data{}, row_description, DecodeFun, Acc0, DecodeOptions, Conn) ->
     receive_loop(no_data, DecodeFun, Acc0, DecodeOptions, Conn);
 receive_loop0(#row_description{fields = Fields}, row_description, DecodeFun, Acc0, DecodeOptions, Conn) ->
-    check_cached_columns(Fields, DecodeOptions, Conn#conn.pool),
     %% oob_update_oid_map_from_fields_if_required(Conn, Fields, DecodeOptions),
     receive_loop({rows, Fields}, DecodeFun, Acc0, DecodeOptions, Conn);
 receive_loop0(#data_row{values = Values}, {rows, Fields} = LoopState, undefined=DecodeFun,
@@ -823,8 +827,6 @@ receive_loop0(#ready_for_query{}, {result, Result}, _Fun, _Acc0, _DecodeOptions,
 receive_loop0(#error_response{fields = Fields}, LoopState, _Fun, _Acc0, DecodeOptions,
               Conn=#conn{socket=Socket,
                          socket_module=SocketModule}) ->
-    %% a cached statement that the server refused can be out of date
-    forget_cached_statement(DecodeOptions, Conn#conn.pool),
     Error = {error, {pgsql_error, Fields}},
     % We already sent a Sync except when we sent a Flush :-)
     % - when we asked for the statement description
@@ -832,16 +834,21 @@ receive_loop0(#error_response{fields = Fields}, LoopState, _Fun, _Acc0, DecodeOp
     NeedSync = case LoopState of
                    {parse_complete_with_params, _Query, _Args} -> true;
                    {parameter_description_with_params, _Query, _Parameters} -> true;
+                   {row_description_with_params, _Query, _Parameters, _Types} -> true;
                    _ -> false
                end,
-    case NeedSync of
-        true ->
-            case send(SocketModule, Socket, dream_postgres_driver_protocol:encode_sync_message()) of
-                ok -> flush_until_ready_for_query(Error, Conn);
-                {error, _} = SendSyncPacketError -> SendSyncPacketError
-            end;
-        false ->
-            flush_until_ready_for_query(Error, Conn)
+    Flushed = case NeedSync of
+                  true ->
+                      case send(SocketModule, Socket, dream_postgres_driver_protocol:encode_sync_message()) of
+                          ok -> flush_with_status(Conn);
+                          {error, _} = SendSyncPacketError -> SendSyncPacketError
+                      end;
+                  false ->
+                      flush_with_status(Conn)
+              end,
+    case Flushed of
+        {ok, Status} -> stale_statement(Error, maps:get(code, Fields, undefined), Status, DecodeOptions, Conn);
+        {error, _} = FlushError -> FlushError
     end;
 receive_loop0(#ready_for_query{} = Message, _LoopState, _Fun, _Acc0, _DecodeOptions, _Conn) ->
     {error, {protocol_error, {unexpected_message, Message}}};
@@ -850,6 +857,44 @@ receive_loop0(Message, _LoopState, _Fun, _Acc0, _DecodeOptions, Conn=#conn{socke
     send(SocketModule, Socket, dream_postgres_driver_protocol:encode_sync_message()),
     Error = {error, {protocol_error, {unexpected_message, Message}}},
     flush_until_ready_for_query(Error, Conn).
+
+%% A cached statement whose bind the server refused before it ran: 0A000
+%% (cached plan must not change result type, after a schema change) or
+%% 26000 (the statement does not exist, after DEALLOCATE or DISCARD). The
+%% cache forgets it, and the name is closed with the next query. Outside a
+%% transaction (Status idle) the query prepares it again and runs one more
+%% time: nothing ran, so that is safe. Inside a transaction the error has
+%% aborted the transaction, so the query returns the error: the caller
+%% rolls the transaction back and can run it again.
+stale_statement(Error, Code, Status, DecodeOptions, #conn{statements=Statements})
+  when Code =:= <<"0A000">>; Code =:= <<"26000">> ->
+    case lists:keyfind(named_statement, 1, DecodeOptions) of
+        {named_statement, Sql} ->
+            dream_postgres_driver_statements:forget(Statements, Sql),
+            case Status of
+                idle -> {prepare_again, Error};
+                _ -> Error
+            end;
+        false ->
+            Error
+    end;
+stale_statement(Error, _Code, _Status, _DecodeOptions, _Conn) ->
+    Error.
+
+%% Reads up to the ReadyForQuery after an error, and gives its
+%% transaction status.
+flush_with_status(Conn=#conn{owner=Pid, socket=Socket, socket_module=SocketModule, parameters=Parameters}) ->
+    case receive_message(SocketModule, Socket, Conn, []) of
+        {ok, #parameter_status{name=Name, value=Value}} ->
+            gen_statem:cast(Pid, {set_parameter, Name, Value}),
+            flush_with_status(Conn#conn{parameters=Parameters#{Name => Value}});
+        {ok, #ready_for_query{transaction_status=Status}} ->
+            {ok, Status};
+        {ok, _OtherMessage} ->
+            flush_with_status(Conn);
+        {error, _} = ReceiveError ->
+            ReceiveError
+    end.
 
 flush_until_ready_for_query(Result, Conn=#conn{owner=Pid,
                                                socket=Socket,
