@@ -719,7 +719,10 @@ sync_and_flush(Error, Conn=#conn{socket=Socket, socket_module=SocketModule}) ->
 %% format that its new type needs, the run goes on. When it did not (a
 %% column of a type with no codec that changed to a type with one comes as
 %% text), no row is decoded, and the query gives the error
-%% #{error := statement_changed, column := Name, oid := Oid}. A bind with
+%% #{error := statement_changed, column := Name, oid := Oid}. The
+%% statement ran (the rows come after the execute), so its change stays:
+%% committed outside a transaction, part of the open transaction inside
+%% one, which the server does not abort. A bind with
 %% one format code applies it to every column, so a new column of a
 %% statement with one text column comes as text too. A change that the
 %% server refuses at the bind (a format code for each column and another

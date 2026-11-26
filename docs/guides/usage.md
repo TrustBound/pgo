@@ -72,7 +72,7 @@ A pool can also be a child of the supervisor of your application. `Name` is the 
 
 The type of the pool configuration in `dream_postgres_driver`.
 
-### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L184-L207"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L189-L212"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
 
 ```erlang
 -type pool_config() :: #{host => string(),
@@ -105,7 +105,7 @@ The type of the pool configuration in `dream_postgres_driver`.
 
 The types of the options of a query in `dream_postgres_driver`.
 
-### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L168-L182"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L173-L187"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
 
 ```erlang
 -type decode_fun() :: fun((row(), fields()) -> row()) | undefined.
@@ -185,3 +185,9 @@ DREAM_POSTGRES_DRIVER_PORTS=5516,5517,5518,5519 rebar3 ct --cover
 rebar3 cover --verbose
 rebar3 eunit
 ```
+
+## A statement that changed after the cache took it
+
+The driver keeps the column types of each statement that it ran. After a schema change, a run of such a statement can give `#{error := statement_changed, column := Name, oid := Oid}`: a column changed to a type that needs another format, so the driver decodes no row. The next run of the query works.
+
+The statement ran before the driver saw the change. An INSERT, an UPDATE or a DELETE made its change. Outside a transaction, that change is committed. Inside a transaction, the transaction stays open and usable, and the change is part of it. Do not run the statement again only because of this error, or it writes two times.

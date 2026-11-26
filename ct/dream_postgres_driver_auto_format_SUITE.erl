@@ -18,7 +18,8 @@ all() ->
     [column_without_codec, column_with_codec, mixed_row, array_without_codec,
      parameter_without_codec, parameter_without_codec_not_binary, null_parameter_without_codec,
      table_round_trip, cache_reused, schema_change_new_column, schema_change_text_column,
-     column_type_changes, codec_less_column_gets_codec, column_count_change_with_text].
+     column_type_changes, codec_less_column_gets_codec, column_count_change_with_text,
+     statement_changed_after_insert, statement_changed_in_transaction].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(dream_postgres_driver),
@@ -197,6 +198,47 @@ column_count_change_with_text(Config) ->
          ?assertEqual([{<<"test=r/test">>, 3}], rows(Pool, Sql, [])),
          #{command := drop} = query(Pool, ["drop table ", Table])
      end || Pool <- pools(Config)].
+
+%% statement_changed comes after the statement ran: the row of an
+%% INSERT ... RETURNING stays in the table
+statement_changed_after_insert(Config) ->
+    [begin
+         {Table, Sql} = returning_after_change(Pool),
+         ?assertMatch({error, #{error := statement_changed, column := <<"w">>}},
+                      dream_postgres_driver:query(Sql, [], #{pool => Pool})),
+         ?assertEqual([{2}], rows(Pool, ["select count(*) from ", Table], [])),
+         #{command := drop} = query(Pool, ["drop table ", Table])
+     end || Pool <- pools(Config)].
+
+%% inside a transaction, the transaction stays open and usable after
+%% statement_changed, and the row is part of it
+statement_changed_in_transaction(Config) ->
+    [begin
+         {Table, Sql} = returning_after_change(Pool),
+         Count = dream_postgres_driver:transaction(
+                   Pool,
+                   fun() ->
+                           {error, #{error := statement_changed}} = dream_postgres_driver:query(Sql, [], #{}),
+                           #{rows := [{N}]} = dream_postgres_driver:query(["select count(*) from ", Table], [], #{}),
+                           N
+                   end, #{}),
+         ?assertEqual(2, Count),
+         ?assertEqual([{2}], rows(Pool, ["select count(*) from ", Table], [])),
+         #{command := drop} = query(Pool, ["drop table ", Table])
+     end || Pool <- pools(Config)].
+
+%% a table and an INSERT ... RETURNING that the cache took with a column of
+%% a type with no codec, which then changed to int8
+returning_after_change(Pool) ->
+    Table = unique_table(),
+    #{command := create} = query(Pool, ["create table ", Table,
+                                        " (v int4, w aclitem default 'test=r/test')"]),
+    Sql = ["insert into ", Table, " (v) values (1) returning w"],
+    ?assertEqual([{<<"test=r/test">>}], rows(Pool, Sql, [])),
+    #{command := alter} = query(Pool, ["alter table ", Table, " alter column w drop default"]),
+    #{command := alter} = query(Pool, ["alter table ", Table, " alter column w type int8 using 1"]),
+    #{command := alter} = query(Pool, ["alter table ", Table, " alter column w set default 5"]),
+    {Table, Sql}.
 
 %% helpers
 

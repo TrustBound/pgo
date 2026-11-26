@@ -130,7 +130,7 @@ Then run a query, or a transaction:
 
 The pool configuration holds the PostgreSQL connection settings, the settings of the pool, such as its size, and the defaults of the options of a query:
 
-### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L184-L207"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-pool-configuration-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L189-L212"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-pool-configuration-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
 
 ```erlang
 -type pool_config() :: #{host => string(),
@@ -161,7 +161,7 @@ The pool configuration holds the PostgreSQL connection settings, the settings of
 
 A query takes its options in the third argument of `dream_postgres_driver:query/3`:
 
-### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L168-L182"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-options-of-a-query-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L173-L187"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-options-of-a-query-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
 
 ```erlang
 -type decode_fun() :: fun((row(), fields()) -> row()) | undefined.

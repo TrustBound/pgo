@@ -27,7 +27,12 @@
 %%%   column of a cached statement changed to a type that needs another
 %%%   format, for example from a type with no codec to one with a codec. No
 %%%   row is decoded, the cache forgets the statement, and the next run of
-%%%   the query works (`statement_changed_error()').</li>
+%%%   the query works (`statement_changed_error()').
+%%%   The statement ran before the driver saw the change: an INSERT, an
+%%%   UPDATE or a DELETE made its change. Outside a transaction that change
+%%%   is committed. Inside a transaction, the transaction stays open and
+%%%   usable, and the change is part of it. Do not run such a statement
+%%%   again only because of this error, or it writes two times.</li>
 %%% <li>`{dream_postgres_driver_protocol, {parameters, Expected, Given}}':
 %%%   the number of parameters is wrong.</li>
 %%% <li>`{socket_error, Reason}': a send or a receive on the socket of the
