@@ -104,9 +104,10 @@ container_type_info(TypeInfo, _Config) ->
 %% decimal number: spaces around it, a sign, digits with a decimal point
 %% and an exponent (`-1.50', `.5', `2.5e-3'), an underscore between two
 %% digits (`1_000.5'), and `NaN', `Infinity', `inf' and their signed forms
-%% in any case. The scale is the scale that `numeric_in' gives: `1.50'
-%% keeps its two digits after the point. Any other text, such as the
-%% `0x1F' form, gives `error'.
+%% in any case, and the integer forms of PostgreSQL 16 and later (`0x1F',
+%% `-0o17', `0b_1010_0101'). The scale is the scale that `numeric_in'
+%% gives: `1.50' keeps its two digits after the point. Any other text
+%% gives `error'.
 -spec from_text(binary()) -> {ok, iodata()} | error.
 from_text(Text) when is_binary(Text) ->
     %% the parse is a chain of matches: a text that is not a number fails
@@ -138,6 +139,15 @@ numeric_binary(<<"+", Rest/binary>>) ->
 numeric_binary(Rest) ->
     finite_binary(?SIGN_POSITIVE, Rest).
 
+%% the integer forms of PostgreSQL 16 and later: 0x, 0o and 0b, with an
+%% underscore after the prefix or between two digits, and no fraction or
+%% exponent. The scale is 0.
+finite_binary(Sign, <<"0x", Digits/binary>>) ->
+    based_binary(Sign, 16, Digits);
+finite_binary(Sign, <<"0o", Digits/binary>>) ->
+    based_binary(Sign, 8, Digits);
+finite_binary(Sign, <<"0b", Digits/binary>>) ->
+    based_binary(Sign, 2, Digits);
 %% the number is Integer.Fraction * 10 ^ Exponent; its value is
 %% Coefficient * 10 ^ (Exponent - length(Fraction)), and its scale is
 %% length(Fraction) - Exponent, at least 0, as numeric_in gives it
@@ -152,6 +162,29 @@ finite_binary(Sign, Text) ->
     Coefficient = binary_to_integer(<<"0", Integer/binary, Fraction/binary>>),
     DScale = max(0, byte_size(Fraction) - Exponent),
     nbase(Sign, Coefficient, Exponent - byte_size(Fraction), DScale).
+
+based_binary(Sign, Base, Text) ->
+    Digits = based_digits(Text, Base, <<>>),
+    nbase(Sign, binary_to_integer(Digits, Base), 0, 0).
+
+%% the digits of the whole text, without the underscores: an underscore
+%% can come first (after the prefix) or between two digits, and is then
+%% followed by a digit
+based_digits(<<>>, _Base, Acc) when Acc =/= <<>> ->
+    Acc;
+based_digits(<<"_", D, Rest/binary>>, Base, Acc) ->
+    true = is_digit(D, Base),
+    based_digits(Rest, Base, <<Acc/binary, D>>);
+based_digits(<<D, Rest/binary>>, Base, Acc) ->
+    true = is_digit(D, Base),
+    based_digits(Rest, Base, <<Acc/binary, D>>).
+
+is_digit(D, Base) when D >= $0, D =< $9 ->
+    D - $0 < Base;
+is_digit(D, 16) when D >= $a, D =< $f ->
+    true;
+is_digit(_D, _Base) ->
+    false.
 
 %% the digits at the start, without the underscores between them
 digits(Text) ->

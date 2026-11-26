@@ -57,6 +57,9 @@
 
 %% A parameter or a column of a type with no codec, also after the driver
 %% loaded the types of the pool again one time.
+%% The driver loads the types again on its own connection, so it cannot
+%% see a type that an open transaction made: that type gives this error
+%% until the transaction commits.
 -type unknown_oid_error() :: #{error := unknown_oid,
                                module := module(),
                                oid := pg_types:oid()}.

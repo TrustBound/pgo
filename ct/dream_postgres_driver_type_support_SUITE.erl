@@ -39,7 +39,8 @@ groups() ->
                                composite_text, composite_default_unchanged, composite_encode_text,
                                anonymous_record_text, nested_composite_text,
                                array_of_ranges_text, array_of_composites_text,
-                               numeric_array_encode_text, range_domain_text]},
+                               numeric_array_encode_text, non_decimal_encode_text,
+                               range_domain_text]},
      {reload, [], [new_type_read_and_send, unknown_oid_after_reload,
                    unknown_oid_one_reload_for_many_columns, unknown_oid_parameter,
                    unknown_oid_null_parameter]},
@@ -50,7 +51,7 @@ groups() ->
                      random_ltree, random_lquery, random_ltxtquery,
                      random_numrange, random_nummultirange, random_composite,
                      random_numrange_array, random_anonymous_record,
-                     random_numeric_array_encode]}].
+                     random_numeric_array_encode, random_non_decimal_encode]}].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(dream_postgres_driver),
@@ -213,7 +214,8 @@ numrange_encode_text(_Config) ->
 numrange_encode_bad_text(_Config) ->
     [?assertMatch({error, #{error := badarg_encoding, value := Text}},
                   dream_postgres_driver:query("select $1::numrange", [{{Text, <<"2">>}, {true, false}}]))
-     || Text <- [<<"abc">>, <<"0x1F">>, <<"1__0">>, <<"_1">>, <<"1e">>, <<".">>, <<"">>, <<"1.2.3">>]],
+     || Text <- [<<"abc">>, <<"0x">>, <<"0x1.5">>, <<"0xg">>, <<"0b102">>, <<"0o8">>,
+                 <<"0x__1">>, <<"0x1_">>, <<"1__0">>, <<"_1">>, <<"1e">>, <<".">>, <<"">>, <<"1.2.3">>]],
     ?assertEqual([{1}], rows("select 1")).
 
 nummultirange_text(_Config) ->
@@ -272,6 +274,14 @@ numeric_array_encode_text(_Config) ->
                  rows("select $1::numeric[]::text",
                       [[<<"1.50">>, null, <<"nan">>, <<"-inf">>, <<"-0.000">>,
                         <<"123456789012345678901234567890">>]])).
+
+%% the integer forms of PostgreSQL 16 and later, as a plain numeric
+%% parameter (text) accepts them
+non_decimal_encode_text(_Config) ->
+    ?assertEqual([{<<"[31,4095]">>, <<"{-15,165,0}">>}],
+                 rows("select $1::numrange::text, $2::numeric[]::text",
+                      [{{<<"0x1F">>, <<" 0XFF_F ">>}, {true, true}},
+                       [<<"-0o17">>, <<"0b_1010_0101">>, <<"+0x0">>]])).
 
 range_domain_text(_Config) ->
     ?assertEqual([{{{<<"1.50">>, <<"2">>}, {true, false}}}],
@@ -476,6 +486,48 @@ random_numeric_array_encode(Config) ->
          ?assertEqual([], Mismatches)
      end || Pool <- ?config(pools, Config)],
     ok.
+
+%% the 0x, 0o and 0b forms inside a range and an array: each text, read as
+%% a bound or an element, is the text the server reads from the same
+%% literal
+random_non_decimal_encode(Config) ->
+    seed(Config, {37, 38, 39}),
+    Texts = [non_decimal_text() || _ <- seq()],
+    [begin
+         Mismatches = lists:append(
+                        [begin
+                             [{Param}] = rows_on(Pool, "select $1::numeric[]::text", [Batch], #{}),
+                             [{Literal}] = rows_on(Pool, ["select array[",
+                                                          lists:join(", ", [["'", T, "'::numeric"] || T <- Batch]),
+                                                          "]::text"], [], #{}),
+                             [{Range}] = rows_on(Pool, "select $1::numrange::text",
+                                                 [{{hd(Batch), unbound}, {true, false}}], #{}),
+                             [{RangeLiteral}] = rows_on(Pool, ["select numrange('", hd(Batch),
+                                                               "'::numeric, null)::text"], [], #{}),
+                             [{Batch, Param, Literal} || Param =/= Literal]
+                                 ++ [{hd(Batch), Range, RangeLiteral} || Range =/= RangeLiteral]
+                         end || Batch <- batches(Texts, 10)]),
+         ct:pal("~p: ~p non-decimal texts encoded, ~p mismatches", [Pool, length(Texts), length(Mismatches)]),
+         ?assertEqual([], Mismatches)
+     end || Pool <- ?config(pools, Config)],
+    ok.
+
+non_decimal_text() ->
+    {Prefix, Digits} = lists:nth(rand:uniform(3), [{"0x", "0123456789abcdefABCDEF"},
+                                                    {"0o", "01234567"},
+                                                    {"0b", "01"}]),
+    Size = case rand:uniform(10) of
+               10 -> rand:uniform(400);
+               _ -> rand:uniform(20)
+           end,
+    Body = lists:append([[lists:nth(rand:uniform(length(Digits)), Digits)]
+                         ++ case rand:uniform(6) of 1 -> "_"; _ -> "" end
+                         || _ <- lists:seq(1, Size)]),
+    %% no underscore at the end
+    Clean = string:trim(Body, trailing, "_"),
+    Start = case rand:uniform(6) of 1 -> "_"; _ -> "" end,
+    Case = case rand:uniform(4) of 1 -> string:uppercase(Prefix); _ -> Prefix end,
+    list_to_binary([lists:nth(rand:uniform(3), ["", "-", "+"]), Case, Start, Clean]).
 
 %% the round trip
 

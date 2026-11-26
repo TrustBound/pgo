@@ -40,6 +40,9 @@ format_error(#{error := badarg_decoding, reason := non_finite_coordinate, type :
 
 %% @doc The error for a value of a type that has no codec: the type map of
 %% the pool has no entry for its oid, also after one reload of the types.
+%% The driver loads the types again on its own connection, so it cannot
+%% see a type that an open transaction made: that type gives this error
+%% until the transaction commits.
 -spec unknown_oid_error(pg_types:oid()) -> #{error := unknown_oid, module := module(), oid := pg_types:oid()}.
 unknown_oid_error(Oid) ->
     #{error => unknown_oid, module => ?MODULE, oid => Oid}.
