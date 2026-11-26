@@ -47,10 +47,20 @@
 %%% `{dream_postgres_driver_error, Fields}' (the server refused the login,
 %%% for example `28P01' for a wrong password, `3D000' for a missing
 %%% database, `28000' for a role that pg_hba refuses),
-%%% `{socket_error, Reason}' (for example `econnrefused', `nxdomain',
-%%% `timeout', `closed'), `{tls_error, Reason}' (`ssl_refused' when the
-%%% server has no SSL, or the error of `ssl:connect/2'),
-%%% `{protocol_error, Detail}' and `{null_byte, password}'.
+%%% `{dns_failed, Host}' (the lookup of the host name failed: OTP gives
+%%% `nxdomain' for every failed lookup, a timeout of the resolver
+%%% included), `{socket_error, Reason}' (an error of the OS, for example
+%%% `econnrefused' or `etimedout', or `closed' when the server closed the
+%%% connection before the login completed), `{tls_error, Reason}'
+%%% (`ssl_refused' when the server has no SSL, or the error of
+%%% `ssl:connect/2'), `{protocol_error, Detail}' and `{null_byte, password}'
+%%% (from a password function only).
+%%%
+%%% The pool refuses a configuration that cannot connect when it starts,
+%%% with a `config_error()': `{null_byte, password}' or
+%%% `{null_byte, {parameter, Name}}' (PostgreSQL cannot receive a null byte
+%%% in the startup packet), `{invalid_host, Host}' (a character that is not
+%%% visible ASCII) or `{invalid_port, Port}' (not 0 to 65535).
 %%%
 %%% == Types with no codec ==
 %%%
@@ -94,6 +104,7 @@
               error/0,
               decoding_error/0,
               connect_error/0,
+              config_error/0,
               unknown_oid_error/0,
               pool/0,
               row/0,
@@ -124,7 +135,14 @@
                        | {socket_error, term()}
                        | {tls_error, term()}
                        | {protocol_error, term()}
+                       | {dns_failed, binary()}
                        | {null_byte, password}.
+
+%% The error of a pool start for a configuration that cannot connect: see
+%% the module doc.
+-type config_error() :: {null_byte, password | {parameter, binary()}}
+                      | {invalid_host, binary()}
+                      | {invalid_port, term()}.
 
 %% A value of the result that the driver cannot decode, such as a NaN
 %% coordinate of a geometric type (reason non_finite_coordinate). Type is
@@ -197,8 +215,9 @@
                          extra => term()} |
                        list({atom(), string() | integer() | boolean()}).
 
-%% @doc Starts connection pool as a child of dream_postgres_driver_sup.
--spec start_pool(pool(), pool_config()) -> {ok, pid()}.
+%% @doc Starts connection pool as a child of dream_postgres_driver_sup. A
+%% configuration that cannot connect gives a `config_error()'.
+-spec start_pool(pool(), pool_config()) -> {ok, pid()} | {error, config_error() | term()}.
 start_pool(Name, PoolConfig) ->
     dream_postgres_driver_sup:start_child(Name, PoolConfig).
 

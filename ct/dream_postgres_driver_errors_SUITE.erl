@@ -58,8 +58,9 @@ server_down(_Config) ->
     ?assertEqual({error, {connect_failed, {socket_error, econnrefused}}},
                  query_on_new_pool(#{port => free_port()})).
 
+%% .invalid is a name that never resolves (RFC 6761)
 unknown_host(_Config) ->
-    ?assertEqual({error, {connect_failed, {socket_error, nxdomain}}},
+    ?assertEqual({error, {connect_failed, {dns_failed, <<"no-such-host.invalid">>}}},
                  query_on_new_pool(#{host => "no-such-host.invalid"})).
 
 %% the test servers have no SSL

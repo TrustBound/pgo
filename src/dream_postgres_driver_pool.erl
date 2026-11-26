@@ -60,19 +60,24 @@ start_link(Pool, PoolConfig) ->
     end.
 
 %% @doc Normalizes the pool configuration, refuses a null byte in the
-%% password or in a startup parameter, and puts a password string into a
+%% password or in a startup parameter, refuses a host or a port that
+%% gen_tcp:connect/3 cannot take (see
+%% dream_postgres_driver_handler:check_address/1), and puts a password string into a
 %% function. The supervisors keep the pool configuration in their child
 %% specs and print it in their status and in their reports: a function
 %% prints without its value. A password function from the caller is not
 %% changed, and is checked at connect time.
 -spec prepare_pool_config(dream_postgres_driver:pool_config() | list())
                          -> {ok, dream_postgres_driver:pool_config()}
-                          | {error, {null_byte, password | {parameter, binary()}}}.
+                          | {error, dream_postgres_driver:config_error()}.
 prepare_pool_config(PoolConfig) ->
     PoolConfig1 = normalize_pool_config(PoolConfig),
     case dream_postgres_driver_handler:check_startup_options(PoolConfig1) of
         ok ->
-            {ok, hide_password(PoolConfig1)};
+            case dream_postgres_driver_handler:check_address(PoolConfig1) of
+                ok -> {ok, hide_password(PoolConfig1)};
+                {error, _} = AddressError -> AddressError
+            end;
         {error, _} = Error ->
             Error
     end.

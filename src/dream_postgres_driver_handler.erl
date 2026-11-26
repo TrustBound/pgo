@@ -11,7 +11,8 @@
          simple_query/2,
          close/1,
          process_active_data/3,
-         check_startup_options/1]).
+         check_startup_options/1,
+         check_address/1]).
 
 -ifdef(TEST).
 -export([startup_parameters/1]).
@@ -156,6 +157,11 @@ open(Pool, PoolConfig) ->
                     %% the statement cache of a connection that works
                     {ok, Ready#conn{statements=statement_cache(PoolConfig)}}
             end;
+        {error, nxdomain} ->
+            %% Only the resolver gives nxdomain (gen_tcp.erl:605), never
+            %% the OS. OTP gives nxdomain for every lookup that fails, a
+            %% timeout of the resolver included (inet.erl:3804).
+            {error, {dns_failed, host_text(Host)}};
         {error, ConnectReason} ->
             {error, {socket_error, ConnectReason}}
     end.
@@ -296,6 +302,49 @@ parameter_key(Name) ->
 %% a function is known only at connect time: setup_startup/2 calls the
 %% function, then checks the value it returns. The error names the
 %% password or the parameter, but never holds a value.
+%% gen_tcp:connect/3 exits, and does not return an error, for a host name
+%% with a character that is not visible ASCII (inet.erl:3740 gives einval,
+%% and gen_tcp.erl:595 makes einval an exit with badarg) and for a port
+%% that is not 0 to 65535 (inet_tcp.erl:159 has no clause for it). The
+%% pool refuses such a host or port when it starts, so that no connection
+%% process exits at each connect. A host that starts with / or @ is the
+%% directory of a Unix socket, which no resolver reads.
+-spec check_address(map()) -> ok | {error, {invalid_host, binary()} | {invalid_port, term()}}.
+check_address(Options) ->
+    Host = maps:get(host, Options, ?DEFAULT_HOST),
+    Port = maps:get(port, Options, ?DEFAULT_PORT),
+    case valid_host(Host) of
+        false ->
+            {error, {invalid_host, host_text(Host)}};
+        true when not is_integer(Port); Port < 0; Port > 65535 ->
+            {error, {invalid_port, Port}};
+        true ->
+            ok
+    end.
+
+valid_host("/" ++ _) -> true;
+valid_host("@" ++ _) -> true;
+valid_host(Host) when is_list(Host) ->
+    lists:all(fun(C) -> is_integer(C) andalso C >= 16#21 andalso C =< 16#7e end, Host);
+valid_host(Host) when is_atom(Host) ->
+    valid_host(atom_to_list(Host));
+valid_host(Host) ->
+    inet:is_ip_address(Host).
+
+%% The host as text, for an error.
+host_text(Host) when is_atom(Host) ->
+    atom_to_binary(Host);
+host_text(Host) ->
+    try unicode:characters_to_binary(Host) of
+        Text when is_binary(Text) -> Text;
+        _ -> term_text(Host)
+    catch
+        error:badarg -> term_text(Host)
+    end.
+
+term_text(Term) ->
+    unicode:characters_to_binary(io_lib:format("~tp", [Term])).
+
 -spec check_startup_options(map()) -> ok | {error, {null_byte, password | {parameter, binary()}}}.
 check_startup_options(Options) ->
     case has_null_byte(maps:get(password, Options, ?DEFAULT_PASSWORD)) of

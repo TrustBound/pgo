@@ -9,13 +9,16 @@
 %% null byte in the password or in a startup parameter cannot go to the
 %% server. The pool refuses such a configuration when it starts. A
 %% password given as a function is known only at connect time, so each
-%% connection attempt checks the value that the function returns.
+%% connection attempt checks the value that the function returns. The pool
+%% also refuses a host or a port that gen_tcp:connect/3 cannot take.
 
 all() -> [password, password_binary, user, database, parameter_name,
           parameter_value, application_name, startup_parameters_check,
           linked_caller_survives, valid_configuration_starts,
           password_function, password_function_binary,
-          password_function_connects].
+          password_function_connects, host_with_space, host_with_control,
+          host_not_ascii, port_too_big, port_negative, port_not_integer,
+          valid_addresses].
 
 init_per_suite(Config) ->
     application:ensure_all_started(dream_postgres_driver),
@@ -50,6 +53,33 @@ parameter_value(_Config) ->
 application_name(_Config) ->
     refused(application_name, #{application_name => <<"billing", 0>>},
             {null_byte, {parameter, <<"application_name">>}}).
+
+%% gen_tcp:connect/3 exits with badarg for a host with a character that is
+%% not visible ASCII, and with function_clause for a port that is not 0 to
+%% 65535. The pool refuses them when it starts.
+host_with_space(_Config) ->
+    refused(host_with_space, #{host => "bad host"}, {invalid_host, <<"bad host">>}).
+
+host_with_control(_Config) ->
+    refused(host_with_control, #{host => <<"db", 9, "host">>}, {invalid_host, <<"db", 9, "host">>}).
+
+host_not_ascii(_Config) ->
+    refused(host_not_ascii, #{host => "d\x{e9}b"}, {invalid_host, <<"d", 16#c3, 16#a9, "b">>}).
+
+port_too_big(_Config) ->
+    refused(port_too_big, #{port => 70000}, {invalid_port, 70000}).
+
+port_negative(_Config) ->
+    refused(port_negative, #{port => -1}, {invalid_port, -1}).
+
+port_not_integer(_Config) ->
+    refused(port_not_integer, #{port => "5432"}, {invalid_port, "5432"}).
+
+valid_addresses(_Config) ->
+    [?assertEqual(ok, dream_postgres_driver_handler:check_address(Options))
+     || Options <- [#{}, #{host => "localhost", port => 0}, #{host => "db.example.com", port => 65535},
+                    #{host => "/var/run/postgresql dir"}, #{host => localhost},
+                    #{host => {127, 0, 0, 1}}, #{host => {0, 0, 0, 0, 0, 0, 0, 1}}]].
 
 startup_parameters_check(_Config) ->
     ?assertEqual(ok, dream_postgres_driver_handler:check_startup_options(
