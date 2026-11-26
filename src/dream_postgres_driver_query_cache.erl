@@ -3,6 +3,8 @@
 -export([start_link/0,
          lookup/2,
          insert/3,
+         remove/2,
+         clear/1,
          reset/0,
          delete/1]).
 
@@ -26,6 +28,17 @@ lookup(Pool, Query) ->
 
 insert(Pool, Query, RowDescription) ->
     ets:insert(?MODULE, {{Pool, Query}, RowDescription}).
+
+%% Forgets the statement of Query: the next run describes it again.
+remove(Pool, Query) ->
+    true = ets:delete(?MODULE, {Pool, Query}),
+    ok.
+
+%% Forgets every statement of Pool. A pool that starts again can have
+%% another database, with other types.
+clear(Pool) ->
+    true = ets:match_delete(?MODULE, {{Pool, '_'}, '_'}),
+    ok.
 
 reset() ->
     gen_statem:call(?MODULE, reset).

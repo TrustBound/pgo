@@ -333,31 +333,30 @@ new_type_read_and_send(_Config) ->
     ?assertEqual(1, reloads()).
 
 %% pg_node_tree has a send function and no codec
+%% pg_node_tree has a send function and no codec: after one reload, its
+%% column comes in text format
 unknown_oid_after_reload(_Config) ->
     reset_reloads(),
-    ?assertEqual({error, #{error => unknown_oid,
-                           module => dream_postgres_driver_protocol,
-                           oid => 194,
-                           column => <<"ev_action">>}},
-                 dream_postgres_driver:query("select ev_action from pg_rewrite limit 1")),
+    [{Tree}] = rows("select ev_action from pg_rewrite limit 1"),
+    ?assertEqual(rows("select ev_action::text from pg_rewrite limit 1"), [{Tree}]),
     ?assertEqual(1, reloads()),
     ?assertEqual("No codec for the type with oid 194, also after the types were loaded again",
                  lists:flatten(dream_postgres_driver:format_error(
                                  #{error => unknown_oid, module => dream_postgres_driver_protocol,
                                    oid => 194}))),
-    %% the connection stays usable
     ?assertEqual([{1}], rows("select 1")).
 
 unknown_oid_one_reload_for_many_columns(_Config) ->
     reset_reloads(),
-    ?assertMatch({error, #{error := unknown_oid, oid := 194}},
-                 dream_postgres_driver:query("select ev_action, ev_qual, ev_action from pg_rewrite limit 1")),
+    [{A, _, A}] = rows("select ev_action, ev_qual, ev_action from pg_rewrite limit 1"),
     ?assertEqual(1, reloads()).
 
+%% a parameter of a type with no codec goes as text when it is a binary;
+%% another term is unknown_oid
 unknown_oid_parameter(_Config) ->
     reset_reloads(),
     ?assertMatch({error, #{error := unknown_oid, oid := 194}},
-                 dream_postgres_driver:query("select $1::pg_node_tree is null", [<<"x">>])),
+                 dream_postgres_driver:query("select $1::pg_node_tree is null", [1])),
     ?assertEqual(1, reloads()),
     ?assertEqual([{1}], rows("select 1")).
 

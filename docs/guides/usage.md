@@ -72,7 +72,7 @@ A pool can also be a child of the supervisor of your application. `Name` is the 
 
 The type of the pool configuration in `dream_postgres_driver`.
 
-### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L181-L204"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L170-L193"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
 
 ```erlang
 -type pool_config() :: #{host => string(),
@@ -105,7 +105,7 @@ The type of the pool configuration in `dream_postgres_driver`.
 
 The types of the options of a query in `dream_postgres_driver`.
 
-### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L164-L179"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
+### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L154-L168"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a>
 
 ```erlang
 -type decode_fun() :: fun((row(), fields()) -> row()) | undefined.
@@ -113,7 +113,6 @@ The types of the options of a query in `dream_postgres_driver`.
 -type decode_option() :: return_rows_as_maps | {return_rows_as_maps, boolean()} |
                          column_name_as_atom | {column_name_as_atom, boolean()} |
                          numeric_as_text | {numeric_as_text, boolean()} |
-                         {text_columns, [non_neg_integer()]} |
                          {decode_fun, decode_fun()}.
 
 -type pool_option() :: queue | {queue, boolean()} |

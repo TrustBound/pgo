@@ -25,8 +25,7 @@
          decode_strings/1,
          bind_requires_statement_description/1,
          lookup_type_infos/3,
-         is_text_format/1,
-         encode_bind_message/6,
+         encode_bind_message/7,
          unknown_oid_error/1,
          format_error/1]).
 
@@ -162,14 +161,19 @@ encode_parse_message(PreparedStatementName, Query, DataTypes) ->
 %%
 -spec encode_bind_message(pg_pool:conn(), iodata(), iodata(), [any()], [pg_types:oid()]) -> iolist().
 encode_bind_message(Conn, PortalName, StatementName, Parameters, ParametersDataTypes) ->
-    encode_bind_message(Conn, PortalName, StatementName, Parameters, ParametersDataTypes, all_binary).
+    TypeInfos = lookup_type_infos(Conn, ParametersDataTypes, true),
+    encode_bind_message(Conn, PortalName, StatementName, Parameters, ParametersDataTypes, TypeInfos,
+                        all_binary).
 
-%% @doc Encode a bind message. ResultFormats is all_binary (one format code,
-%% binary, for all columns) or a list with text or binary for each result
-%% column (the option text_columns).
+%% @doc Encode a bind message. TypeInfos are the type infos of the
+%% parameter types, from lookup_type_infos/3. ResultFormats is all_binary
+%% (one format code, binary, for all columns) or a list with text or binary
+%% for each result column.
 -spec encode_bind_message(pg_pool:conn(), iodata(), iodata(), [any()], [pg_types:oid()],
+                          [#type_info{} | {unknown_oid, pg_types:oid()}],
                           all_binary | [text | binary]) -> iolist().
-encode_bind_message(Conn, PortalName, StatementName, Parameters, ParametersDataTypes, ResultFormats) ->
+encode_bind_message(_Conn, PortalName, StatementName, Parameters, ParametersDataTypes, TypeInfos,
+                    ResultFormats) ->
     ParametersCount = length(Parameters),
     ParametersCountBin = <<ParametersCount:16/integer>>,
     case length(ParametersDataTypes) =/= ParametersCount of
@@ -178,7 +182,8 @@ encode_bind_message(Conn, PortalName, StatementName, Parameters, ParametersDataT
         false ->
             ok
     end,
-    ParametersWithTypes = lists:zip(Parameters, parameter_type_infos(Conn, Parameters, ParametersDataTypes)),
+    ParametersWithTypes = [{Parameter, parameter_type_info(Parameter, TypeInfo)}
+                           || {Parameter, TypeInfo} <- lists:zip(Parameters, TypeInfos)],
 
     ParametersValues = [checked_encode_parameter(Parameter, TypeInfo)
                         || {Parameter, TypeInfo} <- ParametersWithTypes],
@@ -207,7 +212,7 @@ encode_bind_message(Conn, PortalName, StatementName, Parameters, ParametersDataT
 -spec encode_parameter(any(), #type_info{} | {unknown_oid, pg_types:oid()} | text_format) -> iodata().
 encode_parameter(null, _Type) ->
     <<-1:32/integer>>;
-encode_parameter({text_format, Text}, text_format) ->
+encode_parameter(Text, text_format) ->
     [<<(byte_size(Text)):32/integer>>, Text];
 encode_parameter(_Parameter, {unknown_oid, Oid}) ->
     error(unknown_oid_error(Oid));
@@ -216,28 +221,15 @@ encode_parameter(Parameter, #type_info{typsend = <<"numeric_send">>}) when is_bi
 encode_parameter(Parameter, TypeInfo) ->
     pg_types:encode(Parameter, TypeInfo).
 
-%% @doc True for a parameter {text_format, Text} with a binary Text: it
-%% goes in text format, and the server reads it with the input function of
-%% the type that it inferred for the parameter. It needs no type info, so
-%% it works for a type with no codec.
--spec is_text_format(term()) -> boolean().
-is_text_format({text_format, Text}) when is_binary(Text) -> true;
-is_text_format(_) -> false.
-
-%% The type info of each parameter. A text_format parameter needs none and
-%% does not load the types again.
-parameter_type_infos(Conn, Parameters, Oids) ->
-    Pairs = lists:zip(Parameters, Oids, trim),
-    Needed = [Oid || {Parameter, Oid} <- Pairs, not is_text_format(Parameter)],
-    fill_type_infos(Pairs, lookup_type_infos(Conn, Needed, true)).
-
-fill_type_infos([], []) ->
-    [];
-fill_type_infos([{Parameter, _} | Pairs], TypeInfos) ->
-    case is_text_format(Parameter) of
-        true -> [text_format | fill_type_infos(Pairs, TypeInfos)];
-        false -> [hd(TypeInfos) | fill_type_infos(Pairs, tl(TypeInfos))]
-    end.
+%% A parameter of a type with no codec goes as text when it is a binary:
+%% the server reads the text with the input function of the type that it
+%% inferred, so a type such as aclitem or an extension type that no codec
+%% knows works with a plain text parameter. Another term for such a type
+%% is an unknown_oid error.
+parameter_type_info(Parameter, {unknown_oid, _}) when is_binary(Parameter) ->
+    text_format;
+parameter_type_info(_Parameter, TypeInfo) ->
+    TypeInfo.
 
 format_code(text) -> 0;
 format_code(binary) -> 1.
@@ -264,7 +256,7 @@ type_name(text_format) ->
 -spec parameter_format(any(), #type_info{} | {unknown_oid, pg_types:oid()} | text_format) -> binary().
 parameter_format(Parameter, #type_info{typsend = <<"numeric_send">>}) when is_binary(Parameter) ->
     <<0:16/integer>>;
-parameter_format({text_format, _}, text_format) ->
+parameter_format(_Text, text_format) ->
     <<0:16/integer>>;
 %% a NULL has no bytes, so its format is only what the server checks: in
 %% text format it needs the input function of the type, which every type
@@ -577,7 +569,7 @@ with_type_infos([Field | Fields], [TypeInfo | TypeInfos]) ->
 %% time, not one time for each field
 decode_row_description_message0(0, <<>>, Conn, DecodeOpts, Acc) ->
     Fields = lists:reverse(Acc),
-    %% a column in text format (the option text_columns) is the text that
+    %% a column in text format (a type with no codec) is the text that
     %% the server wrote, and needs no type info
     Binary = [Field || Field=#row_description_field{format=binary} <- Fields],
     TypeInfos = lookup_type_infos(Conn, [Oid || #row_description_field{data_type_oid=Oid} <- Binary],
@@ -744,6 +736,6 @@ decode_value(#row_description_field{name=Name,
         error:Error=#{error := Tag} when Tag =:= badarg_decoding; Tag =:= unknown_oid ->
             error(Error#{column => Name})
     end;
-%% a column in text format (the option text_columns): the text of the server
+%% a column in text format (a type with no codec): the text of the server
 decode_value(#row_description_field{format = text}, Value, _OIDMap, _DecodeOptions) ->
     binary:copy(Value).

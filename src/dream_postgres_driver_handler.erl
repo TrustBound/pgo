@@ -18,6 +18,7 @@
 -endif.
 
 -include("dream_postgres_driver_internal.hrl").
+-include_lib("pg_types/include/pg_types.hrl").
 
 -define(DEFAULT_HOST, "127.0.0.1").
 -define(DEFAULT_PORT, 5432).
@@ -58,11 +59,9 @@ resolve_password(Options) ->
     |   {parse_complete_with_params, iodata(), [any()]}
         % expect parameter_description
     |   {parameter_description_with_params, iodata(), [any()]}
-        % expect row_description or no_data, then send the bind (text_columns)
-    |   {row_description_with_params, [any()], [oid()]}
-        % expect row_description or no_data
-    |   pre_bind_row_description
-        % expect bind_complete
+        % expect row_description or no_data, then send the bind
+    |   {row_description_with_params, iodata(), [any()], [oid()]}
+        % expect row_description or no_data, then send the bind
     |   bind_complete
         % expect row_description or no_data
     |   row_description
@@ -543,42 +542,33 @@ extended_query(Conn=#conn{socket=Socket,
                           socket_module=SocketModule,
                           pool=Pool}, Query, Parameters, DecodeOptions, PerRowFun, Acc0) ->
     _ = setopts(SocketModule, Socket, [{active, false}]),
-    ParseMessage = dream_postgres_driver_protocol:encode_parse_message("", Query, []),
-    %% We ask for a description of parameters only if required. A query
-    %% with text_columns always asks for the description, and does not use
-    %% the cache:
-    %% - The bind of such a query has one format code for each result
-    %%   column, so it needs the number of columns of the statement. Only
-    %%   the description of the statement gives it. The cache keeps the
-    %%   parameter types, which the parse does not need either.
-    %% - A number of columns in the cache can be wrong after a change to
-    %%   the schema, for example `select *' after ALTER TABLE ADD COLUMN.
-    %%   The server then refuses the bind (08P01, a bind with N result
-    %%   formats for M columns). Inside a transaction block that error
-    %%   aborts the transaction, so the driver cannot clear the cache and
-    %%   send the query again. With the description, the number comes from
-    %%   the same parse as the bind, so it is always right.
-    TextColumns = proplists:get_value(text_columns, DecodeOptions, []),
-    CacheLookup = case TextColumns of
-                      [] -> dream_postgres_driver_query_cache:lookup(Pool, Query);
-                      _ -> not_found
-                  end,
-    PacketT = case CacheLookup of
-                  DataTypes when is_list(DataTypes) ->
-                      case encode_bind_describe_execute(Conn, Parameters, DataTypes) of
+    %% A query asks the server to describe its statement the first time
+    %% (Parse, Describe, Flush, then the bind after the answer). The query
+    %% cache keeps the parameter types and the column types of the
+    %% description. From then on the query sends Parse with those parameter
+    %% types, and the bind, in one round trip. See bind_formats/1 for the
+    %% format of each column, and check_cached_columns/3 for a statement
+    %% that changed since the cache took it.
+    PacketT = case dream_postgres_driver_query_cache:lookup(Pool, Query) of
+                  {ParameterTypes, ColumnTypes, NoCodec} ->
+                      ParseMessage = dream_postgres_driver_protocol:encode_parse_message("", Query, ParameterTypes),
+                      TypeInfos = cached_type_infos(Conn, ParameterTypes ++ ColumnTypes, NoCodec),
+                      {ParameterInfos, ColumnInfos} = lists:split(length(ParameterTypes), TypeInfos),
+                      case encode_bind_describe_execute(Conn, Parameters, ParameterTypes, ParameterInfos,
+                                                        bind_formats(ColumnInfos)) of
                           {ok, BindExecute} ->
                               {ok, [ParseMessage, BindExecute], parse_complete,
-                               after_bind_options(Pool, Parameters, DataTypes, DecodeOptions)};
+                               [no_reload_types, {cached_statement, Query, ColumnTypes} | DecodeOptions]};
                           {_, _} = Error ->
                               Error
                       end;
                   not_found ->
+                      ParseMessage = dream_postgres_driver_protocol:encode_parse_message("", Query, []),
                       DescribeStatementMessage = dream_postgres_driver_protocol:encode_describe_message(statement, ""),
                       FlushMessage = dream_postgres_driver_protocol:encode_flush_message(),
                       LoopState0 = {parse_complete_with_params, Query, Parameters},
                       {ok, [ParseMessage, DescribeStatementMessage, FlushMessage], LoopState0,
                        DecodeOptions}
-
               end,
     Result = case PacketT of
         {ok, SinglePacket, LoopState, LoopDecodeOptions} ->
@@ -620,17 +610,17 @@ setopts(gen_tcp, Socket, Options) ->
 setopts(ssl, Socket, Options) ->
     _ = ssl:setopts(Socket, Options).
 
--spec encode_bind_describe_execute(dream_postgres_driver_pool:conn(), [any()], [oid()]) -> {ok, iodata()} | {term(), any()}.
-encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes) ->
-    encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes, all_binary).
-
-encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes, ResultFormats) ->
+-spec encode_bind_describe_execute(dream_postgres_driver_pool:conn(), [any()], [oid()],
+                                   [#type_info{} | {unknown_oid, oid()}], all_binary | [text | binary])
+                                  -> {ok, iodata()} | {term(), any()}.
+encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes, TypeInfos, ResultFormats) ->
     DescribeMessage = dream_postgres_driver_protocol:encode_describe_message(portal, ""),
     ExecuteMessage = dream_postgres_driver_protocol:encode_execute_message("", 0),
     SyncOrFlushMessage = dream_postgres_driver_protocol:encode_sync_message(),
     try
         BindMessage = dream_postgres_driver_protocol:encode_bind_message(Conn, "", "", Parameters,
-                                                                        ParameterDataTypes, ResultFormats),
+                                                                        ParameterDataTypes, TypeInfos,
+                                                                        ResultFormats),
         SinglePacket = [BindMessage, DescribeMessage, ExecuteMessage, SyncOrFlushMessage],
         {ok, SinglePacket}
     catch
@@ -640,32 +630,67 @@ encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes, ResultFormats
             {error, Exception}
     end.
 
-%% The decode options for the rest of a query after its bind. When a
-%% parameter has an oid with no type info, the bind loads the types again,
-%% so the row description of the same query does not load them again: a
-%% query loads the types at most one time.
-%% A {text_format, Text} parameter needs no type info, so it does not count.
-after_bind_options(Pool, Parameters, ParameterDataTypes, DecodeOptions) ->
-    case lists:any(fun({Parameter, Oid}) ->
-                           not dream_postgres_driver_protocol:is_text_format(Parameter)
-                               andalso pg_types:lookup_type_info(Pool, Oid) =:= unknown_oid
-                   end, lists:zip(Parameters, ParameterDataTypes, trim)) of
-        true -> [no_reload_types | DecodeOptions];
-        false -> DecodeOptions
+%% The result format of each column, from its type: binary for a type with
+%% a codec, text for a type with none (such as aclitem, or an extension
+%% type that no codec knows). A text column is the text of the server, as
+%% value::text gives it. When every column is binary, the bind has one
+%% format code for all columns.
+%% A type has a codec only when the types inside it have one too: the
+%% element of an array, each field of a composite, the subtype of a range or
+%% a multirange. An aclitem[] has the codec of arrays, but its elements
+%% have none, so it comes as text.
+bind_formats(ColumnInfos) ->
+    Formats = [case has_codec(Info) of
+                   true -> binary;
+                   false -> text
+               end || Info <- ColumnInfos],
+    case lists:member(text, Formats) of
+        true -> Formats;
+        false -> all_binary
+    end.
+
+has_codec({unknown_oid, _}) ->
+    false;
+has_codec(unknown_oid) ->
+    false;
+has_codec(#type_info{typsend=Send, pool=Pool, base_oid=BaseOid})
+  when Send =:= <<"range_send">>; Send =:= <<"multirange_send">> ->
+    has_codec(pg_types:lookup_type_info(Pool, BaseOid));
+has_codec(#type_info{elem_oid=ElemOid, elem_type=ElemType}) when ElemOid =/= 0 ->
+    has_codec(ElemType);
+has_codec(#type_info{comp_types=CompTypes}) when is_list(CompTypes) ->
+    lists:all(fun has_codec/1, CompTypes);
+has_codec(#type_info{}) ->
+    true.
+
+%% The type infos of a cached statement, with no reload for the types that
+%% had no codec when the statement was described (NoCodec). Another type
+%% with no type info (the types of a pool that started again are not loaded
+%% yet) loads the types again, at most one time.
+cached_type_infos(Conn, Types, NoCodec) ->
+    TypeInfos = dream_postgres_driver_protocol:lookup_type_infos(Conn, Types, false),
+    case [Oid || {unknown_oid, Oid} <- TypeInfos, not lists:member(Oid, NoCodec)] of
+        [] -> TypeInfos;
+        _ -> dream_postgres_driver_protocol:lookup_type_infos(Conn, Types, true)
     end.
 
 %% Sends the bind, the describe of the portal and the execute, after the
-%% description of the statement, and goes on in NextState.
+%% description of the statement. The types of the parameters and of the
+%% columns are looked up together, so the query loads the types again at
+%% most one time. The cache then keeps both lists of types.
 bind_after_description(Conn=#conn{pool=Pool, socket=Socket, socket_module=SocketModule},
-                       Parameters, ParameterDataTypes, ResultFormats, NextState,
+                       Query, Parameters, ParameterTypes, ColumnTypes,
                        DecodeFun, Acc0, DecodeOptions) ->
-    case encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes, ResultFormats) of
+    TypeInfos = dream_postgres_driver_protocol:lookup_type_infos(Conn, ParameterTypes ++ ColumnTypes, true),
+    {ParameterInfos, ColumnInfos} = lists:split(length(ParameterTypes), TypeInfos),
+    case encode_bind_describe_execute(Conn, Parameters, ParameterTypes, ParameterInfos,
+                                      bind_formats(ColumnInfos)) of
         {ok, SinglePacket} ->
+            NoCodec = [Oid || {unknown_oid, Oid} <- TypeInfos],
+            dream_postgres_driver_query_cache:insert(Pool, Query, {ParameterTypes, ColumnTypes, NoCodec}),
             case send(SocketModule, Socket, SinglePacket) of
                 ok ->
-                    receive_loop(NextState, DecodeFun, Acc0,
-                                 after_bind_options(Pool, Parameters, ParameterDataTypes, DecodeOptions),
-                                 Conn);
+                    receive_loop(bind_complete, DecodeFun, Acc0, [no_reload_types | DecodeOptions], Conn);
                 {error, _} = SendError ->
                     SendError
             end;
@@ -681,32 +706,36 @@ sync_and_flush(Error, Conn=#conn{socket=Socket, socket_module=SocketModule}) ->
         {error, _} = SendSyncPacketError -> SendSyncPacketError
     end.
 
-%% The result format codes for a query with text_columns: text (0) for
-%% each column in TextColumns, binary (1) for the others. An index that is
-%% not a column (from 0 to Count - 1) is the error
-%% {text_column_out_of_range, Index, Count}.
-result_formats(TextColumns, Count) ->
-    case [Index || Index <- TextColumns, not (is_integer(Index) andalso Index >= 0 andalso Index < Count)] of
-        [] ->
-            {ok, [case lists:member(Column, TextColumns) of
-                      true -> text;
-                      false -> binary
-                  end || Column <- lists:seq(0, Count - 1)]};
-        [Index | _] ->
-            {error, {text_column_out_of_range, Index, Count}}
+%% A cached statement changed after the cache took it, for example after
+%% ALTER TABLE: the columns of the portal are not the columns in the cache.
+%% The formats of this bind came from the old columns, so a column can come
+%% as text where its type has a codec (the value is then its text). The
+%% cache forgets the statement, and the next run describes it again. A
+%% change that the server refuses (a bind with a wrong number of formats,
+%% a type with no binary output) also makes the cache forget it, in the
+%% error_response clause.
+check_cached_columns(Fields, DecodeOptions, Pool) ->
+    case lists:keyfind(cached_statement, 1, DecodeOptions) of
+        {cached_statement, Query, ColumnTypes} ->
+            case [Oid || #row_description_field{data_type_oid=Oid} <- Fields] of
+                ColumnTypes -> ok;
+                _ -> dream_postgres_driver_query_cache:remove(Pool, Query)
+            end;
+        false ->
+            ok
+    end.
+
+forget_cached_statement(DecodeOptions, Pool) ->
+    case lists:keyfind(cached_statement, 1, DecodeOptions) of
+        {cached_statement, Query, _} -> dream_postgres_driver_query_cache:remove(Pool, Query);
+        false -> ok
     end.
 
 -spec receive_loop(extended_query_loop_state(), dream_postgres_driver:decode_fun(), list(), list(), dream_postgres_driver:conn())
                   -> dream_postgres_driver:result().
 receive_loop(LoopState, DecodeFun, Acc0, DecodeOptions, Conn=#conn{socket=Socket,
                                                                    socket_module=SocketModule}) ->
-    %% the row description before the bind is not used (its format codes
-    %% are not set), so its oids do not load the types again
-    ReceiveOptions = case LoopState of
-                         pre_bind_row_description -> [no_reload_types | DecodeOptions];
-                         _ -> DecodeOptions
-                     end,
-    case receive_message(SocketModule, Socket, Conn, ReceiveOptions) of
+    case receive_message(SocketModule, Socket, Conn, DecodeOptions) of
         {ok, Message} ->
             receive_loop0(Message, LoopState, DecodeFun, Acc0, DecodeOptions, Conn);
         {error, _} = ReceiveError ->
@@ -728,36 +757,22 @@ receive_loop0(#parse_complete{}, {parse_complete_with_params, Query, Parameters}
     receive_loop({parameter_description_with_params, Query, Parameters}, DecodeFun, Acc0, DecodeOptions, Conn);
 receive_loop0(#parameter_description{data_types=ParameterDataTypes},
               {parameter_description_with_params, Query, Parameters}, DecodeFun,
-              Acc0, DecodeOptions, Conn=#conn{pool=Pool}) ->
-    dream_postgres_driver_query_cache:insert(Pool, Query, ParameterDataTypes),
-    case proplists:get_value(text_columns, DecodeOptions, []) of
-        [] ->
-            bind_after_description(Conn, Parameters, ParameterDataTypes, all_binary,
-                                   pre_bind_row_description, DecodeFun, Acc0, DecodeOptions);
-        _ ->
-            %% the bind needs the number of result columns: wait for the
-            %% row description of the statement
-            receive_loop({row_description_with_params, Parameters, ParameterDataTypes},
-                         DecodeFun, Acc0, DecodeOptions, Conn)
-    end;
-receive_loop0(Message, {row_description_with_params, Parameters, ParameterDataTypes}, DecodeFun,
+              Acc0, DecodeOptions, Conn) ->
+    %% the bind waits for the row description: the formats of the columns
+    %% come from their types
+    receive_loop({row_description_with_params, Query, Parameters, ParameterDataTypes},
+                 DecodeFun, Acc0, DecodeOptions, Conn);
+receive_loop0(Message, {row_description_with_params, Query, Parameters, ParameterDataTypes}, DecodeFun,
               Acc0, DecodeOptions, Conn) when is_record(Message, row_description);
                                               is_record(Message, no_data) ->
-    Count = case Message of
-                #row_description{count=C} -> C;
-                #no_data{} -> 0
-            end,
-    case result_formats(proplists:get_value(text_columns, DecodeOptions, []), Count) of
-        {ok, Formats} ->
-            bind_after_description(Conn, Parameters, ParameterDataTypes, Formats,
-                                   bind_complete, DecodeFun, Acc0, DecodeOptions);
-        {error, _} = Error ->
-            sync_and_flush(Error, Conn)
-    end;
-receive_loop0(#row_description{}, pre_bind_row_description, DecodeFun, Acc0, DecodeOptions, Conn) ->
-    receive_loop(bind_complete, DecodeFun, Acc0, DecodeOptions, Conn);
-receive_loop0(#no_data{}, pre_bind_row_description, DecodeFun, Acc0, DecodeOptions, Conn) ->
-    receive_loop(bind_complete, DecodeFun, Acc0, DecodeOptions, Conn);
+    ColumnTypes = case Message of
+                      #row_description{fields=Fields} ->
+                          [Oid || #row_description_field{data_type_oid=Oid} <- Fields];
+                      #no_data{} ->
+                          []
+                  end,
+    bind_after_description(Conn, Query, Parameters, ParameterDataTypes, ColumnTypes,
+                           DecodeFun, Acc0, DecodeOptions);
 
 %% Common paths after bind.
 receive_loop0(#bind_complete{}, bind_complete, DecodeFun, Acc0, DecodeOptions, Conn) ->
@@ -765,6 +780,7 @@ receive_loop0(#bind_complete{}, bind_complete, DecodeFun, Acc0, DecodeOptions, C
 receive_loop0(#no_data{}, row_description, DecodeFun, Acc0, DecodeOptions, Conn) ->
     receive_loop(no_data, DecodeFun, Acc0, DecodeOptions, Conn);
 receive_loop0(#row_description{fields = Fields}, row_description, DecodeFun, Acc0, DecodeOptions, Conn) ->
+    check_cached_columns(Fields, DecodeOptions, Conn#conn.pool),
     %% oob_update_oid_map_from_fields_if_required(Conn, Fields, DecodeOptions),
     receive_loop({rows, Fields}, DecodeFun, Acc0, DecodeOptions, Conn);
 receive_loop0(#data_row{values = Values}, {rows, Fields} = LoopState, undefined=DecodeFun,
@@ -781,9 +797,11 @@ receive_loop0(#command_complete{command_tag = Tag}, _LoopState, DecodeFun, Acc0,
                             rows => lists:reverse(Acc0)}}, DecodeFun, Acc0, DecodeOptions, Conn);
 receive_loop0(#ready_for_query{}, {result, Result}, _Fun, _Acc0, _DecodeOptions, __Socket) ->
     Result;
-receive_loop0(#error_response{fields = Fields}, LoopState, _Fun, _Acc0, _DecodeOptions,
+receive_loop0(#error_response{fields = Fields}, LoopState, _Fun, _Acc0, DecodeOptions,
               Conn=#conn{socket=Socket,
                          socket_module=SocketModule}) ->
+    %% a cached statement that the server refused can be out of date
+    forget_cached_statement(DecodeOptions, Conn#conn.pool),
     Error = {error, {pgsql_error, Fields}},
     % We already sent a Sync except when we sent a Flush :-)
     % - when we asked for the statement description

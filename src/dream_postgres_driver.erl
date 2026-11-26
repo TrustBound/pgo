@@ -35,9 +35,6 @@
 %%%   an ssl connection, OTP's ssl gives `closed' also for a reset.</li>
 %%% <li>`{protocol_error, Detail}': the server sent something that is not
 %%%   the PostgreSQL protocol that the driver expects.</li>
-%%% <li>`{text_column_out_of_range, Index, Count}': the decode option
-%%%   `text_columns' names a column `Index' that the result does not have
-%%%   (it has `Count' columns, from 0).</li>
 %%% <li>`query_timeout': the query ran past its deadline.</li>
 %%% <li>`none_available', `none_available_no_queuing': the pool has a
 %%%   connection, but no connection was free in time (or, with
@@ -55,22 +52,16 @@
 %%% server has no SSL, or the error of `ssl:connect/2'),
 %%% `{protocol_error, Detail}' and `{null_byte, password}'.
 %%%
-%%% == Values in text format ==
+%%% == Types with no codec ==
 %%%
-%%% A type with no codec can still be read and sent through its text, the
-%%% text of its output and input functions:
-%%%
-%%% <ul>
-%%% <li>The decode option `{text_columns, Indexes}' asks for the result
-%%%   columns at these positions (from 0) in text format. Each value of
-%%%   such a column is a binary with the text that the server wrote, as for
-%%%   `value::text'. The other columns stay binary. Such a query always asks
-%%%   the server for the description of its statement first, because the
-%%%   bind needs the number of columns.</li>
-%%% <li>A parameter `{text_format, Text}' (a binary) goes in text format.
-%%%   The server reads it with the input function of the type that it
-%%%   inferred for the parameter, so the parameter needs no codec.</li>
-%%% </ul>
+%%% A result column of a type with no codec (such as `aclitem', or an
+%%% extension type that no codec knows) comes in text format: its value is a
+%%% binary with the text of the server, as `value::text' gives it. The
+%%% driver picks the format of each column from its type at the bind, and
+%%% the other columns stay binary. An array, a composite or a range with an
+%%% element, a field or a subtype of such a type is text too. A binary for a
+%%% parameter of such a type goes in text format, and the server reads it
+%%% with the input function of the type.
 %%%
 %%% Exceptions are not errors of the query: a call of a pool that does not
 %%% run, a query on another pool in a transaction, a rolled-back
@@ -123,7 +114,6 @@
                  | {dream_postgres_driver_protocol, {parameters, non_neg_integer(), non_neg_integer()}}
                  | {socket_error, term()}
                  | {protocol_error, term()}
-                 | {text_column_out_of_range, integer(), non_neg_integer()}
                  | query_timeout
                  | none_available
                  | none_available_no_queuing
@@ -166,7 +156,6 @@
 -type decode_option() :: return_rows_as_maps | {return_rows_as_maps, boolean()} |
                          column_name_as_atom | {column_name_as_atom, boolean()} |
                          numeric_as_text | {numeric_as_text, boolean()} |
-                         {text_columns, [non_neg_integer()]} |
                          {decode_fun, decode_fun()}.
 
 -type pool_option() :: queue | {queue, boolean()} |
