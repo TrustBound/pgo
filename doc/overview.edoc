@@ -17,83 +17,11 @@ Erlang/OTP 20 and above.
 
 == Use ==
 
-Pools defined in the `dream_postgres_driver' application's environment will be started on boot. You can also add pools dynamically with `dream_postgres_driver:start_pool/3'.
-
-To try `dream_postgres_driver' simply modify `config/example.config' by replacing the `host', `database', `user' and `password' values for the database you wish to connect to:
-
-```
-[
-  {dream_postgres_driver, [{pools, [{dream_postgres_driver_default, #{pool_size => 10,
-                              host => "127.0.0.1",
-                              database => "test",
-                              user => "test"}}]}]}
-].
-'''
-
-`dream_postgres_driver_default' is the name of the pool, `size' is the number of connections to create for the pool. Or you can start the pool through `dream_postgres_driver:start_pool/2' which creates it as a child of `dream_postgres_driver' simple one for one:
-
-```
-> dream_postgres_driver:start_pool(default, #{pool_size => 5, host => "127.0.0.1", database => "test", user => "test"}).
-'''
-
-Or start a pool as a child of your application's supervisor:
-
-```
-ChildSpec = #{id => dream_postgres_driver_pool,
-              start => {dream_postgres_driver_pool, start_link, [Name, PoolConfig]},
-              shutdown => 1000},
-'''
-
-Then start a shell with `rebar3 shell', it will boot the applications which will start the pool automatically if it is configured through `sys.config'.
-
-```
-> dream_postgres_driver:query("select 1").
-#{command => select, num_rows => 1, rows => [{1}]}
-> dream_postgres_driver:transaction(fun() ->
->     dream_postgres_driver:query("INSERT INTO my_table(name) VALUES('Name 1')"),
->     dream_postgres_driver:query("INSERT INTO my_table(name) VALUES('Name 2')")
-> end).
-#{command => insert,num_rows => 1,rows => []}
-'''
+The examples of the README and of the guide `docs/guides/usage.md' show how to start a pool, run a query and a transaction, set the options of a pool and of a query, trace, and listen for notifications. Each example there is a copy of a test that runs on each supported PostgreSQL version, so this overview does not repeat them.
 
 == Options ==
 
-Pool configuration includes the Postgres connection information, pool configuration like size and defaults for options used at query time.
-
-```
-#{host => string(),
-  port => integer(),
-  user => string(),
-  password => string(),
-  database => string(),
-
-  %% pool specific settings
-  pool_size => integer(),
-  queue_target => integer(),
-  queue_interval => integer(),
-  idle_interval => integer(),
-
-  %% defaults for options used at query time
-  queue => boolean(),
-  trace => boolean(),
-  decode_opts => [decode_option()]}
-'''
-
-The query time options can also be set through options passed to `dream_postgres_driver:query/3`:
-
-```
-decode_fun() :: fun((row(), fields()) -> row()) | undefined.
-
-decode_option() :: return_rows_as_maps | {return_rows_as_maps, boolean()} |
-                   column_name_as_atom | {column_name_as_atom, boolean()} |
-                   numeric_as_text | {numeric_as_text, boolean()} |
-                   {decode_fun, decode_fun()}.
-
-#{pool => atom(),
-  trace => boolean(),
-  queue => boolean(),
-  decode_opts => [decode_option()]}
-'''
+The types `dream_postgres_driver:pool_config()' and `dream_postgres_driver:options()' list the settings of a pool and the options of a query.
 
 === Query Options ===
 
@@ -131,27 +59,4 @@ decode_option() :: return_rows_as_maps | {return_rows_as_maps, boolean()} |
 
 == Telemetry and Tracing ==
 
-A [https://github.com/beam-telemetry/telemetry Telemetry] event `[dream_postgres_driver, query]' can be attached to for receiving the time a query takes as well as other metadata for each query.
-
-[https://opencensus.io/ OpenCensus] spans can be enabled for queries and transactions by either setting the `trace_default' to `true' for the pool:
-
-```
-> dream_postgres_driver:start_pool(default, #{host => "127.0.0.1",
-                            database => "test",
-                            user => "test",
-                            pool_size => 5}]).
-'''
-
-Or by passing `#{trace => true}' in the options for a query or transaction:
-
-```
-> dream_postgres_driver:query("select 1", [], #{trace => true}).
-#{command => select, num_rows => 1, rows => [{1}]}
-> dream_postgres_driver:transaction(fun() ->
->     dream_postgres_driver:query("INSERT INTO my_table(name) VALUES('Name 1')"),
->     dream_postgres_driver:query("INSERT INTO my_table(name) VALUES('Name 2')")
-> end, #{trace => true}).
-#{command => insert,num_rows => 1,rows => []}
-'''
-
-Note that since this is optional the `opencensus' application is not included as a dependency of `dream_postgres_driver'. So it must be included as a `rebar3' dependency and runtime dependency (listed in your application's `.app.src' `applications' or the list of applications for `relx' to include in a release).
+[https://opentelemetry.io/ OpenTelemetry] spans can be enabled for queries and transactions with `trace => true' in the configuration of a pool, or in the options of one query or transaction. The README and the guide show both. The `opentelemetry' application is not a dependency of `dream_postgres_driver', only `opentelemetry_api'. To record spans, add `opentelemetry' as a `rebar3' dependency and as a runtime dependency of your application.

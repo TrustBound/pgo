@@ -545,8 +545,19 @@ extended_query(Conn=#conn{socket=Socket,
     _ = setopts(SocketModule, Socket, [{active, false}]),
     ParseMessage = dream_postgres_driver_protocol:encode_parse_message("", Query, []),
     %% We ask for a description of parameters only if required. A query
-    %% with text_columns needs the number of its result columns for the
-    %% format codes of the bind, so it always asks for the description.
+    %% with text_columns always asks for the description, and does not use
+    %% the cache:
+    %% - The bind of such a query has one format code for each result
+    %%   column, so it needs the number of columns of the statement. Only
+    %%   the description of the statement gives it. The cache keeps the
+    %%   parameter types, which the parse does not need either.
+    %% - A number of columns in the cache can be wrong after a change to
+    %%   the schema, for example `select *' after ALTER TABLE ADD COLUMN.
+    %%   The server then refuses the bind (08P01, a bind with N result
+    %%   formats for M columns). Inside a transaction block that error
+    %%   aborts the transaction, so the driver cannot clear the cache and
+    %%   send the query again. With the description, the number comes from
+    %%   the same parse as the bind, so it is always right.
     TextColumns = proplists:get_value(text_columns, DecodeOptions, []),
     CacheLookup = case TextColumns of
                       [] -> dream_postgres_driver_query_cache:lookup(Pool, Query);

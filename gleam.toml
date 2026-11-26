@@ -15,6 +15,16 @@ backoff = ">= 1.1.6 and < 2.0.0"
 pg_types = ">= 0.6.0 and < 0.7.0"
 opentelemetry_api = ">= 1.5.0 and < 2.0.0"
 
+[dev-dependencies]
+dream_snippets = ">= 1.0.0 and < 2.0.0"
+
+[tools.dream_snippets]
+# The changelog sections before this version are history. They are not checked.
+checked_from_version = "1.2.0"
+markdown = ["README.md", "docs"]
+# The files that the tests or CI use. A code block of the docs copies one of them.
+tested_files = ["ct", "config", "scripts", "src", ".github"]
+
 [erlang]
 application_start_module = "dream_postgres_driver_app"
 # the driver calls ssl:connect/2 for a pool with ssl

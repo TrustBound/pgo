@@ -66,90 +66,120 @@ Erlang/OTP 26 and above.
 
 ## Use
 
-Pools defined in the `dream_postgres_driver` application's environment will be started on boot. You can also add pools dynamically with `dream_postgres_driver:start_pool/3`.
+Pools defined in the `dream_postgres_driver` application's environment start when the application starts. You can also add pools while the application runs with `dream_postgres_driver:start_pool/2`.
 
-To try `dream_postgres_driver` simply modify `config/example.config` by replacing the `host`, `database`, `user` and `password` values for the database you wish to connect to:
+To try `dream_postgres_driver`, change the `host`, `database`, `user` and `password` values of `config/example.config` to those of your database. `rebar3 shell` reads this file (the `shell` setting of `rebar.config`):
+
+### A pool in the application environment <a href="https://github.com/TrustBound/pgo/blob/1.2.0/config/example.config#L1-L14"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#a-pool-in-the-application-environment-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
 
 ```erlang
 [
-  {dream_postgres_driver, [{pools, [{dream_postgres_driver_default, #{pool_size => 10,
-                                  host => "127.0.0.1",
-                                  database => "test",
-                                  user => "test"}}]}]}
+ {dream_postgres_driver, [{pools, [{dream_postgres_driver_default, #{pool_size => 5,
+                             host => "127.0.0.1",
+                             database => "test",
+                             user => "test",
+                             password => "password"}}]}]},
+
+ {kernel,
+  [{logger_level, debug},
+   {logger,
+    [{handler, default, logger_std_h,
+      #{level => debug, formatter => {logger_formatter, #{single_line => true}}}}
+    ]}]}
 ].
 ```
 
-`dream_postgres_driver_default` is the name of the pool, `size` is the number of connections to create for the pool. Or you can start the pool through `dream_postgres_driver:start_pool/2` which creates it as a child of `dream_postgres_driver`'s simple one for one:
+`dream_postgres_driver_default` is the name of the pool, and `pool_size` is the number of connections of the pool. Or start the pool with `dream_postgres_driver:start_pool/2`, which makes it a child of the `dream_postgres_driver` supervisor:
 
-``` erlang
-> application:ensure_all_started(dream_postgres_driver).
-{ok,[backoff,opentelemetry_api,pg_types,dream_postgres_driver]}
-> dream_postgres_driver:start_pool(dream_postgres_driver_default, #{pool_size => 5, host => "127.0.0.1", database => "test", user => "test"}). 
-```
-
-Or start a pool as a child of your application's supervisor:
-
-``` erlang
-ChildSpec = #{id => dream_postgres_driver_pool,
-              start => {dream_postgres_driver_pool, start_link, [Name, PoolConfig]},
-              shutdown => 1000},
-```
-
-Then start a shell with `rebar3 shell`, it will boot the applications which will start the pool automatically if it is configured through `sys.config`.
+### Start a pool <a href="https://github.com/TrustBound/pgo/blob/1.2.0/ct/dream_postgres_driver_readme_SUITE.erl#L37-L42"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#start-a-pool-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
 
 ```erlang
-> dream_postgres_driver:query("select 1").
-#{command => select, num_rows => 1, rows => [{1}]}
-> dream_postgres_driver:transaction(fun() ->
->     dream_postgres_driver:query("INSERT INTO my_table(name) VALUES('Name 1')"),
->     dream_postgres_driver:query("INSERT INTO my_table(name) VALUES('Name 2')")
-> end).
-#{command => insert,num_rows => 1,rows => []}
+    {ok, _} = application:ensure_all_started(dream_postgres_driver),
+    {ok, _} = dream_postgres_driver:start_pool(dream_postgres_driver_default, #{pool_size => 1,
+                                                                               host => "127.0.0.1",
+                                                                               database => "test",
+                                                                               user => "test",
+                                                                               password => "password"}),
+```
+
+Or start a pool as a child of the supervisor of your application:
+
+### A pool as a child of your supervisor <a href="https://github.com/TrustBound/pgo/blob/1.2.0/ct/dream_postgres_driver_readme_SUITE.erl#L52-L55"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#a-pool-as-a-child-of-your-supervisor-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+
+```erlang
+    ChildSpec = #{id => dream_postgres_driver_pool,
+                  start => {dream_postgres_driver_pool, start_link, [Name, PoolConfig]},
+                  shutdown => 1000},
+    {ok, _} = supervisor:start_child(Sup, ChildSpec),
+```
+
+Then run a query, or a transaction:
+
+### Run a query and a transaction <a href="https://github.com/TrustBound/pgo/blob/1.2.0/ct/dream_postgres_driver_readme_SUITE.erl#L65-L70"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#run-a-query-and-a-transaction-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+
+```erlang
+    #{command := select, rows := [{1}]} = dream_postgres_driver:query("select 1"),
+    #{command := insert} =
+        dream_postgres_driver:transaction(fun() ->
+            dream_postgres_driver:query("insert into my_table (name) values ('Name 1')"),
+            dream_postgres_driver:query("insert into my_table (name) values ('Name 2')")
+        end),
 ```
 
 ## Options
 
-Pool configuration includes the Postgres connection information, pool configuration like size and defaults for options used at query time. 
+The pool configuration holds the PostgreSQL connection settings, the settings of the pool, such as its size, and the defaults of the options of a query:
 
-``` erlang
-#{host => string(),
-  port => integer(),
-  user => string(),
-  password => string(),
-  database => string(),
+### The pool configuration <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L181-L204"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-pool-configuration-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
 
-  %% pool specific settings
-  pool_size => integer(),
-  queue_target => integer(),
-  queue_interval => integer(),
-  idle_interval => integer(),
+```erlang
+-type pool_config() :: #{host => string(),
+                         port => integer(),
+                         user => string(),
+                         password => string() | fun(() -> iodata()),
+                         database => string(),
+                         application_name => atom() | iodata(),
 
-  %% gen_tcp socket options
-  socket_options => [gen_tcp:socket_option()],
+                         %% pool specific settings
+                         pool_size => integer(),
+                         queue_target => integer(),
+                         queue_interval => integer(),
+                         idle_interval => integer(),
 
-  %% defaults for options used at query time
-  queue => boolean(),
-  trace => boolean(),
-  decode_opts => [decode_option()],
+                         %% gen_tcp socket options
+                         socket_options => [gen_tcp:connect_option()],
 
-  %% any value, kept with each connection
-  extra => term()}
+                         %% defaults for options used at query time
+                         queue => boolean(),
+                         trace => boolean(),
+                         decode_opts => [decode_option()],
+
+                         %% any value, kept with the pool and given back by conn_extra/1
+                         extra => term()} |
+                       list({atom(), string() | integer() | boolean()}).
 ```
 
-The query time options can also be set through options passed to `dream_postgres_driver:query/3`:
+A query takes its options in the third argument of `dream_postgres_driver:query/3`:
 
-``` erlang
-decode_fun() :: fun((row(), fields()) -> row()) | undefined.
+### The options of a query <a href="https://github.com/TrustBound/pgo/blob/1.2.0/src/dream_postgres_driver.erl#L164-L179"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#the-options-of-a-query-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
 
-decode_option() :: return_rows_as_maps | {return_rows_as_maps, boolean()} |
-                   column_name_as_atom | {column_name_as_atom, boolean()} |
-                   numeric_as_text | {numeric_as_text, boolean()} |
-                   {decode_fun, decode_fun()}.
-                         
-#{pool => atom(),
-  trace => boolean(),
-  queue => boolean(),
-  decode_opts => [decode_option()]}
+```erlang
+-type decode_fun() :: fun((row(), fields()) -> row()) | undefined.
+
+-type decode_option() :: return_rows_as_maps | {return_rows_as_maps, boolean()} |
+                         column_name_as_atom | {column_name_as_atom, boolean()} |
+                         numeric_as_text | {numeric_as_text, boolean()} |
+                         {text_columns, [non_neg_integer()]} |
+                         {decode_fun, decode_fun()}.
+
+-type pool_option() :: queue | {queue, boolean()} |
+                       {timeout, timeout()} | {deadline, integer()}.
+-type options() :: #{pool => atom(),
+                     trace => boolean(),
+                     include_statement_span_attribute => boolean(),
+                     queue => boolean(),
+                     decode_opts => [decode_option()],
+                     pool_options => [pool_option()]}.
 ```
 
 ### Query Options
@@ -189,24 +219,27 @@ decode_option() :: return_rows_as_maps | {return_rows_as_maps, boolean()} |
 
 [OpenTelemetry](https://opentelemetry.io/) spans can be enabled for queries and transactions by either setting the `trace` to `true` for the pool:
 
-``` erlang
-> dream_postgres_driver:start_pool(dream_postgres_driver_default, #{host => "127.0.0.1", 
-                            database => "test", 
-                            user => "test",
-                            pool_size => 5,
-                            trace => true}]). 
+### Trace every query of a pool <a href="https://github.com/TrustBound/pgo/blob/1.2.0/ct/dream_postgres_driver_readme_SUITE.erl#L74-L79"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#trace-every-query-of-a-pool-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+
+```erlang
+    {ok, _} = dream_postgres_driver:start_pool(traced_pool, #{pool_size => 1,
+                                                             host => "127.0.0.1",
+                                                             database => "test",
+                                                             user => "test",
+                                                             password => "password",
+                                                             trace => true}),
 ```
 
 Or by passing `#{trace => true}` in the options for a query or transaction:
 
+### Trace one query or transaction <a href="https://github.com/TrustBound/pgo/blob/1.2.0/ct/dream_postgres_driver_readme_SUITE.erl#L80-L84"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#trace-one-query-or-transaction-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+
 ```erlang
-> dream_postgres_driver:query("select 1", [], #{trace => true}).
-#{command => select, num_rows => 1, rows => [{1}]}
-> dream_postgres_driver:transaction(fun() ->
->     dream_postgres_driver:query("INSERT INTO my_table(name) VALUES('Name 1')"),
->     dream_postgres_driver:query("INSERT INTO my_table(name) VALUES('Name 2')")
-> end, #{trace => true}).
-#{command => insert,num_rows => 1,rows => []}
+    #{command := select, rows := [{1}]} = dream_postgres_driver:query("select 1", [], #{trace => true}),
+    #{command := select} =
+        dream_postgres_driver:transaction(fun() ->
+            dream_postgres_driver:query("select 1")
+        end, #{trace => true}),
 ```
 
 Note that since this is optional the `opentelemetry` application is not included
@@ -217,35 +250,37 @@ your application's `.app.src` `applications` or the list of applications for
 
 ### Listen/Notify
 
-Use `dream_postgres_driver_notifications:start_link` to create a process holding a connection to
-the database that you can call `dream_postgres_driver_notifications:listen/2` with to listen on a
-channel for notifications. Those notifications will arrive at the calling
-process in the form:
+Use `dream_postgres_driver_notifications:start_link/1` to start a process that holds a connection to the database, and call `dream_postgres_driver_notifications:listen/2` to listen on a channel. A notification comes to the calling process as `{notification, Pid, Ref, Channel, Payload}`:
 
-```
-{notification, Pid, Ref, Channel, Payload}
+### Listen on a channel <a href="https://github.com/TrustBound/pgo/blob/1.2.0/ct/dream_postgres_driver_readme_SUITE.erl#L88-L97"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#listen-on-a-channel-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
+
+```erlang
+    {ok, Pid} = dream_postgres_driver_notifications:start_link(#{database => "test",
+                                                                 user => "test",
+                                                                 password => "password"}),
+    {ok, Ref} = dream_postgres_driver_notifications:listen(Pid, <<"readme_channel">>),
+    #{command := notify} = dream_postgres_driver:query("notify readme_channel, 'hello'"),
+    receive
+        {notification, Pid, Ref, <<"readme_channel">>, <<"hello">>} -> ok
+    after 5000 ->
+        ct:fail(no_notification)
+    end.
 ```
 
 ## Running Tests
 
-Pool functionality is tested with common test suites:
+`scripts/test.sh` runs the tests as CI runs them. It starts the test servers, then runs Common Test on each supported version with coverage, the coverage report and eunit:
 
-```
-$ docker compose up -d
-$ rebar3 ct
-```
+### Run the tests <a href="https://github.com/TrustBound/pgo/blob/1.2.0/scripts/test.sh#L6-L9"><img align="right" alt="Tested snippet" src="https://img.shields.io/badge/%F0%9F%A7%AA_tested-snippet-lightgreen.svg?style=flat-square"></a> <a href="https://github.com/TrustBound/pgo/blob/1.2.0/docs/guides/usage.md#run-the-tests-"><img align="right" alt="Guide: Using dream_postgres_driver" title="Guide: Using dream_postgres_driver" src="https://img.shields.io/badge/%F0%9F%93%96_read-guide-blue.svg?style=flat-square"></a>
 
-`docker compose up -d` builds the image `dream-test-postgres:<version>` from `test/docker/Dockerfile` for PostgreSQL 16, 17, 18 and 19 when it is not there. Each image is `postgres:<version>-alpine` with pgvector (built from a pinned tag), hstore, ltree and citext. Other repositories use the same tags. The default server on port 5432 is version 17. To also run the tests that compare each version, give the ports of the servers `postgres-16` to `postgres-19`:
-
-```
-$ DREAM_POSTGRES_DRIVER_PORTS=5516,5517,5518,5519 rebar3 ct
+```bash
+docker compose up -d
+DREAM_POSTGRES_DRIVER_PORTS=5516,5517,5518,5519 rebar3 ct --cover
+rebar3 cover --verbose
+rebar3 eunit
 ```
 
-Postgres query functionality is tested with eunit, create user `test` and database `test`:
-
-```
-$ rebar3 eunit
-```
+`docker compose up -d` builds the image `dream-test-postgres:<version>` from `test/docker/Dockerfile` for PostgreSQL 16, 17, 18 and 19 when it is not there. Each image is `postgres:<version>-alpine` with pgvector (built from a pinned tag), hstore, ltree and citext. Other repositories use the same tags. The default server on port 5432 is version 17, and the servers `postgres-16` to `postgres-19` listen on ports 5516 to 5519.
 
 ## Acknowledgements
 

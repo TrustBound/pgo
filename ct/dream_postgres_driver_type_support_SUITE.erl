@@ -26,7 +26,7 @@
 
 all() ->
     [{group, pgvector}, {group, ltree}, {group, numeric_containers},
-     {group, reload}, {group, non_finite}, {group, versions}].
+     {group, reload}, {group, codec_errors}, {group, non_finite}, {group, versions}].
 
 groups() ->
     [{pgvector, [], [vector_decode, vector_encode, halfvec_decode, halfvec_encode,
@@ -40,12 +40,15 @@ groups() ->
                                anonymous_record_text, nested_composite_text,
                                array_of_ranges_text, array_of_composites_text,
                                numeric_array_encode_text, non_decimal_encode_text,
+                               exponent_with_plus_sign,
                                range_domain_text]},
      {reload, [], [new_type_read_and_send, unknown_oid_after_reload,
                    unknown_oid_one_reload_for_many_columns, unknown_oid_parameter,
-                   unknown_oid_null_parameter, new_type_during_a_load,
+                   unknown_oid_null_parameter, unknown_oid_in_anonymous_record,
+                   new_type_during_a_load,
                    load_is_atomic]},
-     {non_finite, [], [point_nan, point_infinity, line_nan, lseg_nan, box_nan,
+     {codec_errors, [], [codec_error_texts, hstore_keys]},
+    {non_finite, [], [point_nan, point_infinity, line_nan, lseg_nan, box_nan,
                        path_nan, polygon_infinity, circle_infinity, array_of_points_nan,
                        column_name_as_atom,
                        finite_values_unchanged]},
@@ -458,6 +461,42 @@ wait_for_message(Pid) ->
         _ ->
             timer:sleep(5),
             wait_for_message(Pid)
+    end.
+
+%% a field of an anonymous record with a type that has no codec
+unknown_oid_in_anonymous_record(_Config) ->
+    ?assertMatch({error, #{error := unknown_oid, oid := 194, column := <<"row">>}},
+                 dream_postgres_driver:query("select row(ev_action) from pg_rewrite limit 1")).
+
+exponent_with_plus_sign(_Config) ->
+    ?assertEqual([{<<"{100,0.25}">>}],
+                 rows("select $1::numeric[]::text", [[<<"1e+2">>, <<"25e-2">>]])).
+
+%% the message of a badarg_encoding error has the type spec of the codec
+codec_error_texts(_Config) ->
+    [begin
+         {error, Error} = dream_postgres_driver:query(["select $1::", Type], [Term]),
+         Text = lists:flatten(dream_postgres_driver:format_error(Error)),
+         ?assertNotEqual(nomatch, string:find(Text, Spec), {Type, Text})
+     end || {Type, Term, Spec} <- [{"vector", [1.0], "binary() of float4"},
+                                   {"ltree", 1, "binary()"},
+                                   {"point", 1, "the term of the pg_types module"},
+                                   {"numeric[]", [<<"x">>], "number() | 'NaN'"},
+                                   {"support_pair", {1}, "tuple()"}]].
+
+%% an hstore key or value can be a binary, a string or an atom. The
+%% extension is dropped again: dream_postgres_driver_basic_SUITE makes it.
+hstore_keys(_Config) ->
+    #{command := create} = dream_postgres_driver:query("create extension if not exists hstore"),
+    ok = dream_postgres_driver_test_utils:reload_types(dream_postgres_driver_default),
+    try
+        ?assertEqual([{<<"\"a\"=>\"1\", \"b\"=>\"2\", \"c\"=>NULL">>}],
+                     rows("select $1::hstore::text", [#{"a" => "1", b => <<"2">>, <<"c">> => null}])),
+        {error, Error} = dream_postgres_driver:query("select $1::hstore", [[x]]),
+        ?assertNotEqual(nomatch, string:find(lists:flatten(dream_postgres_driver:format_error(Error)),
+                                             "#{binary() | string() | atom()"))
+    after
+        dream_postgres_driver:query("drop extension hstore")
     end.
 
 %% geometric values with a coordinate that is not finite
