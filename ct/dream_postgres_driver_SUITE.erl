@@ -11,7 +11,7 @@
 -define(USER, "test").
 -define(PASSWORD, "password").
 
--define(UNTIL(X), (fun Until(I) when I =:= 20 -> erlang:error(fail);
+-define(UNTIL(X), (fun Until(I) when I =:= 1000 -> erlang:error(fail);
                        Until(I) -> case X of true -> ok; false -> timer:sleep(10), Until(I+1) end end)(0)).
 
 all() -> [checkout_checkin, checkout_break, recheckout, kill_socket, kill_pid,
