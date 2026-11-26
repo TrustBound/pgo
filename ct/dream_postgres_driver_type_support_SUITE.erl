@@ -43,7 +43,8 @@ groups() ->
                                range_domain_text]},
      {reload, [], [new_type_read_and_send, unknown_oid_after_reload,
                    unknown_oid_one_reload_for_many_columns, unknown_oid_parameter,
-                   unknown_oid_null_parameter, new_type_during_a_load]},
+                   unknown_oid_null_parameter, new_type_during_a_load,
+                   load_is_atomic]},
      {non_finite, [], [point_nan, point_infinity, line_nan, lseg_nan, box_nan,
                        path_nan, polygon_infinity, circle_infinity, array_of_points_nan,
                        column_name_as_atom,
@@ -382,6 +383,52 @@ new_type_during_a_load(_Config) ->
         ok = supervisor:terminate_child(dream_postgres_driver_sup, Pid),
         application:set_env(pg_types, modules, Modules),
         persistent_term:erase(dream_postgres_driver_test_gate_type)
+    end.
+
+%% A query that runs during a load must see the whole old map or the whole
+%% new map, never a part. A reader spins on the type table while a new
+%% pool loads its types. It reads the entry of daterange (3912) and then
+%% the entry of its subtype date (1082), and the reverse. Entries are only
+%% added during a load, so "the first is there and the second is not"
+%% proves that a reader saw a part of the map. Before the fix, pg_types
+%% inserted the entries one at a time, and a daterange could decode
+%% before date was in the map (unknown_oid for date).
+load_is_atomic(_Config) ->
+    Runs = 30,
+    Counts = [partial_views_during_pool_start() || _ <- lists:seq(1, Runs)],
+    Partial = length([C || C <- Counts, C > 0]),
+    ct:pal("~p pool starts, ~p with a partial view of the type map (~p partial reads)",
+           [Runs, Partial, lists:sum(Counts)]),
+    ?assertEqual(0, Partial).
+
+partial_views_during_pool_start() ->
+    Pool = support_atomic,
+    Self = self(),
+    Reader = spawn_link(fun() -> Self ! {partial, spin(Pool, 0)} end),
+    {ok, Pid} = dream_postgres_driver_sup:start_child(Pool, #{pool_size => 1,
+                                                              database => "test",
+                                                              user => "test",
+                                                              password => "password"}),
+    try
+        ?assertEqual([{1}], rows_on(Pool, "select 1", [], #{})),
+        Reader ! stop,
+        receive {partial, Count} -> Count end
+    after
+        ok = supervisor:terminate_child(dream_postgres_driver_sup, Pid),
+        %% the entries of a stopped pool stay in the table, and the next
+        %% start of the pool removes them one at a time; remove them here,
+        %% before the reader of the next run starts
+        ok = dream_postgres_driver_type_server:clear(Pool)
+    end.
+
+spin(Pool, Count) ->
+    receive
+        stop -> Count
+    after 0 ->
+        Partial = [true || {First, Second} <- [{3912, 1082}, {1082, 3912}],
+                           pg_types:lookup_type_info(Pool, First) =/= unknown_oid,
+                           pg_types:lookup_type_info(Pool, Second) =:= unknown_oid],
+        spin(Pool, Count + length(Partial))
     end.
 
 %% waits until the reload request of the query is in the mailbox of the

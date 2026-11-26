@@ -95,7 +95,7 @@ load(Pool, LastReload, RequestTime, PoolConfig) when LastReload < RequestTime ->
                 failed ->
                     failed;
                 TypeInfos ->
-                    _ = pg_types:update(Pool, TypeInfos, Parameters),
+                    ok = update(Pool, TypeInfos, Parameters),
                     TypeInfos
             end;
         {error, _} ->
@@ -105,6 +105,18 @@ load(Pool, LastReload, RequestTime, PoolConfig) when LastReload < RequestTime ->
             failed
     end;
 load(_, _, _, _) ->
+    ok.
+
+%% Puts the type map of a load into the pg_types table in one step. The
+%% map is built first, then all entries go in with one ets:insert/2 of a
+%% list, which ETS makes atomic and isolated: a query that reads the table
+%% during the insert sees all the new entries or none of them.
+%% pg_types:update/3 inserted the entries one at a time, so a query could
+%% find a range and not yet its subtype (unknown_oid for date in a
+%% daterange) during the first load of a pool.
+update(Pool, TypeInfos, Parameters) ->
+    Types = pg_types:update_map(TypeInfos, Parameters, #{}),
+    true = ets:insert(?PG_TYPES_TABLE, [{{Pool, Oid}, TypeInfo} || {Oid, TypeInfo} <- maps:to_list(Types)]),
     ok.
 
 %% The name of a function of a type (typsend and the others) without its
