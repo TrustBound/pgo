@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-11-26
+
+Tests: 215 Common Test cases in about 49 seconds, on PostgreSQL 16.16, 17.12, 18.7 and 19.0 with pgvector 0.8.7 (OTP 29.1.2, Apple M1 Max, 64 GB, macOS 26.5.1). 207 pass. The 8 cases of the `ssl` group fail with `ssl_not_started` on this machine, as they do on 1.0.0 and 1.1.0. The new `dream_postgres_driver_type_support_SUITE` makes about 12,000 random values with fixed seeds on each version (1,000 for each of `vector`, `halfvec`, `sparsevec`, `ltree`, `lquery`, `ltxtquery`, `numrange`, `nummultirange`, a composite, an anonymous record and a `numeric[]` parameter, and 250 for each array and nested composite). Each value goes through the driver in both directions and gets the same `::text` from the server, with no difference.
+
+### Added
+- Codecs for the pgvector types. `vector` and `halfvec` are lists of floats. `sparsevec` is `{sparse_vector, Dimensions, [{Index, Value}]}`, with the index from 1. The module `dream_postgres_driver_type_pgvector` registers `vector_send`, `halfvec_send` and `sparsevec_send`, so each database gets the oids of its own install. A term of the wrong shape is a `badarg_encoding` error.
+- Codecs for the ltree types `ltree`, `lquery` and `ltxtquery`, as binaries with the text of the value (`dream_postgres_driver_type_ltree`).
+- `dream_postgres_driver_numeric_text:from_text/1`, which converts the text of a number to the binary form of `numeric` with no loss.
+- The test image `dream-test-postgres:<version>` (`test/docker/Dockerfile`): `postgres:<version>-alpine` with pgvector, hstore, ltree and citext. `docker-compose.yml` builds it for 16, 17, 18 and 19. The servers `postgres-16` to `postgres-19` listen on ports 5516 to 5519, and `DREAM_POSTGRES_DRIVER_PORTS` gives them to the tests that compare each version. This variable replaces `DREAM_POSTGRES_DRIVER_NUMERIC_PORTS`.
+
+### Changed
+- With `numeric_as_text`, a `numeric` inside a range, a multirange, a named or anonymous composite, and the arrays and domains of these, also decodes to its exact text. Without the option, these values decode as before.
+- A binary for a `numeric` inside an array, a range, a multirange or a composite goes as the exact binary form of the number, with its scale. Before, pg_types parsed it to a float. A text that is not a decimal number (`abc`, `0x1F`) is a `badarg_encoding` error.
+- When a query meets an oid with no type info, the driver loads the types again at most one time for that query. Before, it loaded them for each field and again after the bind. When the oid is still unknown, the query returns `{error, #{error := unknown_oid, oid := Oid}}`. Before, the decode crashed the caller. A `NULL` of such a type needs no codec.
+- The default test server is `dream-test-postgres:17` (alpine), not `postgres:17`. It also makes its socket in `/tmp/postgresql` of the host, where the host allows it.
+
+### Fixed
+- A `point`, `line`, `lseg`, `box`, `path`, `polygon` or `circle` with a `NaN` or an infinite coordinate gives `{error, #{error := badarg_decoding, reason := non_finite_coordinate, type := Name}}`, and the connection stays usable. Before, the caller crashed with a `function_clause`.
+
 ## [1.1.0] - 2026-11-25
 
 Tests: 158 Common Test cases. The new `dream_postgres_driver_numeric_SUITE` compares 2,000 random `numeric` values in each direction with the text of the server, on PostgreSQL 16.16, 17.12, 18.7 and 19.0, with no difference.
