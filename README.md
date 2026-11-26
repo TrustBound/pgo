@@ -8,6 +8,13 @@ What is different from pgo:
 * The `application_name` fix. A caller's `application_name` in `connection_parameters` replaces the default. The driver sends the node name only when the caller gives no name. The startup packet never holds a parameter name two times, and the caller's order stays as it is. The pool option `application_name` (atom or iodata) also sets the name. An entry in `connection_parameters` takes precedence over the pool option.
 * The null byte check. PostgreSQL strings in the startup packet cannot hold a null byte. A pool whose password, user, database, application name or `connection_parameters` hold a null byte does not start: `dream_postgres_driver:start_pool/2` returns `{error, {null_byte, password}}` or `{error, {null_byte, {parameter, Name}}}`. A password given as a function is known only at connect time: each connection attempt calls the function and checks the value it returns before it sends anything. A null byte in that value stops the connection attempt with `{error, {null_byte, password}}`. The error never holds the value.
 * Exact `numeric`. pg_types decodes a `numeric` to an integer or a float, and a float can lose digits. With the decode option `numeric_as_text`, a `numeric` decodes to a binary with its exact text, the same text as `value::text`: `<<"1.50">>`, `<<"-0.000000000000000000001">>`, `<<"NaN">>`, `<<"Infinity">>`. A binary for a `numeric` parameter, such as `<<"12345678901234567.89">>`, goes to the server in text format, so PostgreSQL reads it with its own `numeric_in`: the value keeps all digits and its scale. A text that is not a number gets the error of PostgreSQL, such as `{error, {pgsql_error, #{code := <<"22P02">>, message := <<"invalid input syntax for type numeric: \"abc\"">>}}}`. An integer, a float and the atoms `'NaN'`, `infinity` and `'-infinity'` encode as before.
+* Exact `numeric` inside other values. With `numeric_as_text`, a `numeric` bound of a range or a multirange, a `numeric` field of a composite (named or anonymous), and the same values inside arrays and domains, also decode to their exact text. A binary for such a bound, field or array element goes to the server in the binary form of `numeric`, with all its digits and its scale. `dream_postgres_driver_numeric_text:from_text/1` makes that form. It reads the decimal forms of `numeric_in` (`-1.50`, `.5`, `2.5e-3`, `1_000.5`, `NaN`, `Infinity`, `inf`). Another text, such as `0x1F`, is a `badarg_encoding` error.
+* Extension types. pg_types has no codec for pgvector and ltree. An extension type has no fixed oid, so each module registers the send functions of the extension, and each database gets the oids of its own install:
+  * `vector` and `halfvec` are lists of floats. A float that a `halfvec` cannot hold exactly goes as the nearest 16-bit float.
+  * `sparsevec` is `{sparse_vector, Dimensions, [{Index, Value}]}`, with the elements that are not zero. The index starts at 1, as in the text form `{1:0.5,3:2}/5`.
+  * `ltree`, `lquery` and `ltxtquery` are binaries with the text of the value.
+* A type with no codec. When a query meets an oid that is not in the type map of the pool, such as a type made after the pool started, the driver loads the types again one time for that query. When the oid is still unknown after that, the query returns `{error, #{error := unknown_oid, oid := Oid}}`. A `NULL` of such a type needs no codec. The reload uses a new connection, so it cannot see a type that an open transaction made.
+* Geometric values that are not finite. An Erlang float cannot hold `NaN` or an infinity. A `point`, `line`, `lseg`, `box`, `path`, `polygon` or `circle` with such a coordinate gives `{error, #{error := badarg_decoding, reason := non_finite_coordinate, type := Name}}`, and the connection stays usable. Before, the caller crashed.
 * `gleam.toml`. With this file, a Gleam project can use a local copy of `dream_postgres_driver` as a path dependency. rebar3 does not read it. The Gleam build tool compiles the `test/` directory of a path dependency, so the Common Test suites are in `ct/` (`{ct_opts, [{dir, "ct"}]}` in `rebar.config`). `rebar3 ct` runs them as before. The test certificates stay in `test/certs`.
 
 * Type modules. pg_types 0.6.0 cannot read some built-in PostgreSQL types. dream_postgres_driver carries a reader for each in a `dream_postgres_driver_type_*` module, until a pg_types release has it. Each module names the pg_types change that it mirrors. At start, `dream_postgres_driver_app` puts these modules first in the pg_types `modules` setting. Modules that you set stay after them, so your module replaces a dream_postgres_driver module for the same type. The carried types:
@@ -15,7 +22,7 @@ What is different from pgo:
   * `timetz` is `{{Hours, Minutes, Seconds}, OffsetSecondsEastOfUTC}`.
   * `money` is an integer in the smallest unit of the currency.
   * `macaddr8` is a tuple of 8 bytes.
-  * `box` is `#{point1 => #{x, y}, point2 => #{x, y}}`.
+  * `box` is `#{point1 => #{x, y}, point2 => #{x, y}}`. `dream_postgres_driver_type_geometric` registers `box_send` and uses this module.
   * `xml`, `cstring` and `jsonpath` are binaries.
   * `pg_lsn` and `xid8` are integers.
   * `pg_snapshot` and `txid_snapshot` are `#{xmin, xmax, xip}`.
@@ -146,7 +153,7 @@ decode_option() :: return_rows_as_maps | {return_rows_as_maps, boolean()} |
 * `pool` (default: `dream_postgres_driver_default`): Name of the pool to use for checking out a connection to the database.
 * `return_rows_as_maps` (default: `false`): When `true` each row is returned as a map of column name to value instead of a list of values.
 * `column_name_as_atom` (default: `false`): If `true` converts each column name in the result to an atom.
-* `numeric_as_text` (default: `false`): When `true`, each `numeric` value (also in an array or a domain) decodes to a binary with its exact decimal text, the same text as `value::text` in PostgreSQL: `<<"1.50">>`, `<<"NaN">>`, `<<"Infinity">>`, `<<"-Infinity">>`. When `false`, a `numeric` decodes to an integer or a float, and a float can lose digits.
+* `numeric_as_text` (default: `false`): When `true`, each `numeric` value (also in an array, a domain, a range, a multirange or a composite) decodes to a binary with its exact decimal text, the same text as `value::text` in PostgreSQL: `<<"1.50">>`, `<<"NaN">>`, `<<"Infinity">>`, `<<"-Infinity">>`. When `false`, a `numeric` decodes to an integer or a float, and a float can lose digits.
 * `decode_fun` (default: `undefined`): Optional function for performing transformations on each row in a result. It must be a 2-arity function returning a list or map for the row and takes the row (as a list or map) and a list of `#row_description_field{}` records.
 * `queue` (default: `true`): Whether to wait for a connection from the pool if none are available.
 * `trace` (default: `false`): `dream_postgres_driver` is instrumented with [OpenTelemetry](https://opencensus.io/) and when this option is `true` a span will be created (if sampled).
@@ -220,7 +227,14 @@ process in the form:
 Pool functionality is tested with common test suites:
 
 ```
+$ docker compose up -d
 $ rebar3 ct
+```
+
+`docker compose up -d` builds the image `dream-test-postgres:<version>` from `test/docker/Dockerfile` for PostgreSQL 16, 17, 18 and 19 when it is not there. Each image is `postgres:<version>-alpine` with pgvector (built from a pinned tag), hstore, ltree and citext. Other repositories use the same tags. The default server on port 5432 is version 17. To also run the tests that compare each version, give the ports of the servers `postgres-16` to `postgres-19`:
+
+```
+$ DREAM_POSTGRES_DRIVER_PORTS=5516,5517,5518,5519 rebar3 ct
 ```
 
 Postgres query functionality is tested with eunit, create user `test` and database `test`:

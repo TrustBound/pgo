@@ -8,9 +8,15 @@
 %% the user set after them, so a user module still replaces a dream_postgres_driver
 %% module.
 %%
-%% Each module mirrors a change to pg_types that is not in a pg_types
-%% release. Remove a module when the pg_types release that dream_postgres_driver uses
-%% has the change.
+%% Most modules mirror a change to pg_types that is not in a pg_types
+%% release. Remove such a module when the pg_types release that
+%% dream_postgres_driver uses has the change. Some modules add a type that
+%% pg_types does not have (pgvector, ltree) or a behaviour of this driver
+%% (numeric_as_text, the error for a non-finite coordinate); the doc of
+%% each module says which.
+%%
+%% dream_postgres_driver_type_box is not in the list: the module for the
+%% geometric types registers box_send and uses it for the decode.
 %% @end
 %%%-------------------------------------------------------------------
 -module(dream_postgres_driver_types).
@@ -25,7 +31,6 @@ modules() ->
      dream_postgres_driver_type_timetz,
      dream_postgres_driver_type_money,
      dream_postgres_driver_type_macaddr8,
-     dream_postgres_driver_type_box,
      dream_postgres_driver_type_xml,
      dream_postgres_driver_type_cstring,
      dream_postgres_driver_type_jsonpath,
@@ -40,7 +45,12 @@ modules() ->
      dream_postgres_driver_type_time,
      dream_postgres_driver_type_interval,
      dream_postgres_driver_type_date,
-     dream_postgres_driver_type_anyarray].
+     dream_postgres_driver_type_anyarray,
+     dream_postgres_driver_type_numeric,
+     dream_postgres_driver_type_record,
+     dream_postgres_driver_type_geometric,
+     dream_postgres_driver_type_pgvector,
+     dream_postgres_driver_type_ltree].
 
 %% @doc Sets the pg_types `modules' setting to the dream_postgres_driver modules,
 %% followed by the modules that were already set and are not dream_postgres_driver

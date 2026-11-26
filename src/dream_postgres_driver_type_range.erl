@@ -3,7 +3,9 @@
 %% Replaces pg_range of pg_types 0.6.0. decode_range matched the length of
 %% the lower bound against the typlen of the subtype, so a range over a type
 %% of variable length (numrange) crashed (pg_types issue #21). Remove this
-%% module when a pg_types release has the fix.
+%% module when a pg_types release has the fix, but keep the decode of a
+%% numeric bound as text (the decode option numeric_as_text), which
+%% pg_types does not have.
 
 -behaviour(pg_types).
 
@@ -57,12 +59,15 @@ encode({From, To}, TypeInfo) ->
 
 decode(<<?RANGE_EMPTY:?int8>>, _) ->
     empty;
-decode(<<Flags:?int8, Rest/binary>>, #type_info{pool=Pool, base_oid=BaseOid}) ->
+decode(<<Flags:?int8, Rest/binary>>, #type_info{pool=Pool, base_oid=BaseOid, config=Config}) ->
     case Flags band ?RANGE_EMPTY =/= 0 of
         true ->
             empty;
         false ->
-            BaseTypeInfo = pg_types:lookup_type_info(Pool, BaseOid),
+            %% with the decode option numeric_as_text, a numeric bound
+            %% decodes to its exact text
+            BaseTypeInfo = dream_postgres_driver_numeric_text:container_type_info(
+                             pg_types:lookup_type_info(Pool, BaseOid), Config),
             decode_range(Flags, Rest, BaseTypeInfo)
     end.
 

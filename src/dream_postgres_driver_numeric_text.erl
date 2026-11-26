@@ -10,13 +10,21 @@
 %%
 %% This module is not in the pg_types `modules' setting, because the
 %% default decode of a `numeric' does not change.
+%%
+%% `from_text/1' does the other direction: it converts the text of a
+%% number to the binary form that `numeric_send' writes, with no loss.
+%% `dream_postgres_driver_type_numeric' uses it for a binary inside a
+%% range, a multirange, a composite or an array, where the value cannot go
+%% as text.
 %% @end
 %%%-------------------------------------------------------------------
 -module(dream_postgres_driver_numeric_text).
 
 -export([decode/2,
          to_text/1,
-         type_info/1]).
+         from_text/1,
+         type_info/1,
+         container_type_info/2]).
 
 -include_lib("pg_types/include/pg_types.hrl").
 
@@ -57,16 +65,139 @@ to_text(<<NDigits:16/unsigned, Weight:16/signed, Sign:16/unsigned, DScale:16/uns
         false -> Unsigned
     end.
 
-%% @doc Returns the type info that decodes with this module, for a
-%% `numeric' (or a domain over it) or an array of `numeric'. Any other
+%% @doc Returns the type info that decodes each `numeric' in it with this
+%% module: a `numeric' (or a domain over it), and a `numeric' inside an
+%% array, a composite, a range or a multirange, at any depth. Any other
 %% type info comes back the same.
--spec type_info(#type_info{}) -> #type_info{}.
+%%
+%% The fields of a named composite are in its type info, so they change
+%% here. A range, a multirange and a composite with no field types (an
+%% anonymous record) find the type of a bound or a field only when they
+%% decode, so this function marks them with the config `numeric_as_text',
+%% and their decode calls `container_type_info/2' for each type it finds.
+-spec type_info(#type_info{} | unknown_oid) -> #type_info{} | unknown_oid.
 type_info(TypeInfo=#type_info{typsend = <<"numeric_send">>}) ->
     TypeInfo#type_info{module=?MODULE};
-type_info(TypeInfo=#type_info{elem_type=ElemTypeInfo=#type_info{typsend = <<"numeric_send">>}}) ->
-    TypeInfo#type_info{elem_type=ElemTypeInfo#type_info{module=?MODULE}};
+type_info(TypeInfo=#type_info{typsend=Send, comp_types=CompTypes})
+  when Send =:= <<"range_send">>;
+       Send =:= <<"multirange_send">>;
+       Send =:= <<"record_send">> ->
+    TypeInfo#type_info{config=?MODULE, comp_types=comp_types(CompTypes)};
+type_info(TypeInfo=#type_info{elem_type=ElemTypeInfo=#type_info{}}) ->
+    TypeInfo#type_info{elem_type=type_info(ElemTypeInfo)};
 type_info(TypeInfo) ->
     TypeInfo.
+
+%% @doc The type info that a range, a multirange or a record uses for a
+%% bound or a field that it looked up when it decodes. `Config' is the
+%% config of the container: with the mark of `type_info/1', a `numeric' in
+%% the found type decodes to its text.
+-spec container_type_info(#type_info{} | unknown_oid, term()) -> #type_info{} | unknown_oid.
+container_type_info(TypeInfo, ?MODULE) ->
+    type_info(TypeInfo);
+container_type_info(TypeInfo, _Config) ->
+    TypeInfo.
+
+%% @doc Converts the text of a number to the binary form that
+%% `numeric_send' writes, with its size first, as a pg_types encode
+%% returns it. The text has the forms of PostgreSQL's `numeric_in' for a
+%% decimal number: spaces around it, a sign, digits with a decimal point
+%% and an exponent (`-1.50', `.5', `2.5e-3'), an underscore between two
+%% digits (`1_000.5'), and `NaN', `Infinity', `inf' and their signed forms
+%% in any case. The scale is the scale that `numeric_in' gives: `1.50'
+%% keeps its two digits after the point. Any other text, such as the
+%% `0x1F' form, gives `error'.
+-spec from_text(binary()) -> {ok, iodata()} | error.
+from_text(Text) when is_binary(Text) ->
+    %% the parse is a chain of matches: a text that is not a number fails
+    %% one of them
+    try numeric_binary(string:lowercase(string:trim(Text, both, " \t\n\r\v\f"))) of
+        Data -> {ok, [<<(iolist_size(Data)):32/integer>>, Data]}
+    catch
+        error:_ -> error
+    end.
+
+%%
+
+comp_types(CompTypes) when is_list(CompTypes) ->
+    [type_info(CompType) || CompType <- CompTypes];
+comp_types(CompTypes) ->
+    CompTypes.
+
+numeric_binary(<<"nan">>) ->
+    <<0:16, 0:16, ?SIGN_NAN:16, 0:16>>;
+numeric_binary(Infinity) when Infinity =:= <<"infinity">>; Infinity =:= <<"+infinity">>;
+                              Infinity =:= <<"inf">>; Infinity =:= <<"+inf">> ->
+    <<0:16, 0:16, ?SIGN_POSITIVE_INFINITY:16, 0:16>>;
+numeric_binary(Infinity) when Infinity =:= <<"-infinity">>; Infinity =:= <<"-inf">> ->
+    <<0:16, 0:16, ?SIGN_NEGATIVE_INFINITY:16, 0:16>>;
+numeric_binary(<<"-", Rest/binary>>) ->
+    finite_binary(?SIGN_NEGATIVE, Rest);
+numeric_binary(<<"+", Rest/binary>>) ->
+    finite_binary(?SIGN_POSITIVE, Rest);
+numeric_binary(Rest) ->
+    finite_binary(?SIGN_POSITIVE, Rest).
+
+%% the number is Integer.Fraction * 10 ^ Exponent; its value is
+%% Coefficient * 10 ^ (Exponent - length(Fraction)), and its scale is
+%% length(Fraction) - Exponent, at least 0, as numeric_in gives it
+finite_binary(Sign, Text) ->
+    {Integer, Rest1} = digits(Text),
+    {Fraction, Rest2} = case Rest1 of
+                            <<".", AfterPoint/binary>> -> digits(AfterPoint);
+                            _ -> {<<>>, Rest1}
+                        end,
+    true = byte_size(Integer) + byte_size(Fraction) > 0,
+    Exponent = exponent(Rest2),
+    Coefficient = binary_to_integer(<<"0", Integer/binary, Fraction/binary>>),
+    DScale = max(0, byte_size(Fraction) - Exponent),
+    nbase(Sign, Coefficient, Exponent - byte_size(Fraction), DScale).
+
+%% the digits at the start, without the underscores between them
+digits(Text) ->
+    digits(Text, <<>>).
+
+digits(<<D, Rest/binary>>, Acc) when D >= $0, D =< $9 ->
+    digits(Rest, <<Acc/binary, D>>);
+digits(<<"_", D, Rest/binary>>, Acc) when D >= $0, D =< $9, Acc =/= <<>> ->
+    digits(Rest, <<Acc/binary, D>>);
+digits(Rest, Acc) ->
+    {Acc, Rest}.
+
+exponent(<<>>) ->
+    0;
+exponent(<<"e-", Digits/binary>>) ->
+    -exponent_digits(Digits);
+exponent(<<"e+", Digits/binary>>) ->
+    exponent_digits(Digits);
+exponent(<<"e", Digits/binary>>) ->
+    exponent_digits(Digits).
+
+exponent_digits(Text) ->
+    {Digits, <<>>} = digits(Text),
+    binary_to_integer(Digits).
+
+%% Coefficient * 10 ^ Exponent10 in base 10000: the exponent is made a
+%% multiple of 4, the digits are cut into groups of 4, and the groups of
+%% zeros at the end are dropped (the scale keeps the zeros of the text)
+nbase(_Sign, 0, _Exponent10, DScale) ->
+    <<0:16, 0:16, ?SIGN_POSITIVE:16, DScale:16>>;
+nbase(Sign, Coefficient, Exponent10, DScale) ->
+    Shift = ((Exponent10 rem ?NBASE_DIGITS) + ?NBASE_DIGITS) rem ?NBASE_DIGITS,
+    Exponent4 = (Exponent10 - Shift) div ?NBASE_DIGITS,
+    Groups = groups(Coefficient * pow10(Shift), []),
+    Weight = length(Groups) - 1 + Exponent4,
+    Digits = drop_trailing_zeros(Groups),
+    [<<(length(Digits)):16, Weight:16/signed, Sign:16, DScale:16>>
+     | [<<Digit:16>> || Digit <- Digits]].
+
+groups(0, Acc) ->
+    Acc;
+groups(Integer, Acc) ->
+    groups(Integer div 10000, [Integer rem 10000 | Acc]).
+
+drop_trailing_zeros(Groups) ->
+    lists:reverse(lists:dropwhile(fun(Group) -> Group =:= 0 end, lists:reverse(Groups))).
 
 %%
 

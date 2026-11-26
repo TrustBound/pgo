@@ -30,6 +30,8 @@
 
 -export_type([result/0,
               error/0,
+              decoding_error/0,
+              unknown_oid_error/0,
               pool/0,
               row/0,
               options/0,
@@ -41,7 +43,23 @@
                     num_rows := non_neg_integer() | table,
                     rows := [row()]} | {error, error()} | {error, any()}.
 
--type error() :: {dream_postgres_driver_error, #{error_field() => binary()}} | pg_types:encoding_error().
+-type error() :: {dream_postgres_driver_error, #{error_field() => binary()}} | pg_types:encoding_error()
+                 | decoding_error() | unknown_oid_error().
+
+%% A value of the result that the driver cannot decode, such as a NaN
+%% coordinate of a geometric type (reason non_finite_coordinate). Type is
+%% the name of the type.
+-type decoding_error() :: #{error := badarg_decoding,
+                            module := module(),
+                            reason := atom(),
+                            type := binary(),
+                            value := binary()}.
+
+%% A parameter or a column of a type with no codec, also after the driver
+%% loaded the types of the pool again one time.
+-type unknown_oid_error() :: #{error := unknown_oid,
+                               module := module(),
+                               oid := pg_types:oid()}.
 
 -type pool() :: atom().
 

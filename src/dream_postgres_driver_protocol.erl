@@ -24,13 +24,58 @@
          decode_row/4,
          decode_strings/1,
          bind_requires_statement_description/1,
+         lookup_type_infos/3,
+         unknown_oid_error/1,
          format_error/1]).
 
 -define(PROTOCOL_VERSION_MAJOR, <<3:16/integer>>).
 -define(PROTOCOL_VERSION_MINOR, <<0:16/integer>>).
 
 format_error({parameters, Needed, Given}) ->
-    io_lib:format("parameters needed for query not equal to number of arguments ~b != ~b", [Needed, Given]).
+    io_lib:format("parameters needed for query not equal to number of arguments ~b != ~b", [Needed, Given]);
+format_error(#{error := unknown_oid, oid := Oid}) ->
+    io_lib:format("No codec for the type with oid ~b, also after the types were loaded again", [Oid]);
+format_error(#{error := badarg_decoding, reason := non_finite_coordinate, type := Type}) ->
+    io_lib:format("Error decoding type ~s. A coordinate is NaN or infinite, which an Erlang float cannot hold.", [Type]).
+
+%% @doc The error for a value of a type that has no codec: the type map of
+%% the pool has no entry for its oid, also after one reload of the types.
+-spec unknown_oid_error(pg_types:oid()) -> #{error := unknown_oid, module := module(), oid := pg_types:oid()}.
+unknown_oid_error(Oid) ->
+    #{error => unknown_oid, module => ?MODULE, oid => Oid}.
+
+%% @doc Looks up the type info of each oid. When the type map of the pool
+%% has no entry for one or more of them (a type that was made after the
+%% pool loaded its types, or a type of an extension with no codec), it
+%% loads the types again one time and looks up those oids again. An oid
+%% with no entry after that is `{unknown_oid, Oid}'.
+%% With `Reload' false, it does not load the types again.
+-spec lookup_type_infos(dream_postgres_driver_pool:conn(), [pg_types:oid()], boolean())
+                       -> [#type_info{} | {unknown_oid, pg_types:oid()}].
+lookup_type_infos(_Conn, [], _Reload) ->
+    [];
+lookup_type_infos(Conn=#conn{pool=Pool}, Oids, Reload) ->
+    First = [{Oid, pg_types:lookup_type_info(Pool, Oid)} || Oid <- Oids],
+    case lists:keymember(unknown_oid, 2, First) of
+        false ->
+            [TypeInfo || {_, TypeInfo} <- First];
+        true when not Reload ->
+            [case TypeInfo of
+                 unknown_oid -> {unknown_oid, Oid};
+                 _ -> TypeInfo
+             end || {Oid, TypeInfo} <- First];
+        true ->
+            dream_postgres_driver_connection:reload_types(Conn),
+            [case TypeInfo of
+                 unknown_oid ->
+                     case pg_types:lookup_type_info(Pool, Oid) of
+                         unknown_oid -> {unknown_oid, Oid};
+                         Found -> Found
+                     end;
+                 _ ->
+                     TypeInfo
+             end || {Oid, TypeInfo} <- First]
+    end.
 
 -spec encode_startup_message([{iodata(), iodata()}]) -> iolist().
 encode_startup_message(Parameters) ->
@@ -109,30 +154,16 @@ encode_parse_message(PreparedStatementName, Query, DataTypes) ->
 %% @doc Encode a bind message.
 %%
 -spec encode_bind_message(pg_pool:conn(), iodata(), iodata(), [any()], [pg_types:oid()]) -> iolist().
-encode_bind_message(Conn=#conn{pool=Pool}, PortalName, StatementName, Parameters, ParametersDataTypes) ->
+encode_bind_message(Conn, PortalName, StatementName, Parameters, ParametersDataTypes) ->
     ParametersCount = length(Parameters),
     ParametersCountBin = <<ParametersCount:16/integer>>,
-    ParametersWithTypes =
-        try lists:zipwith(fun(P, Oid) ->
-                                  TypeInfo =
-                                      case pg_types:lookup_type_info(Pool, Oid) of
-                                          unknown_oid ->
-                                              dream_postgres_driver_connection:reload_types(Conn),
-                                              pg_types:lookup_type_info(Pool, Oid);
-                                          T ->
-                                              T
-                                      end,
-                                  {P, TypeInfo}
-                          end, Parameters, ParametersDataTypes)
-        catch
-            error:function_clause:Stacktrace ->
-                case length(ParametersDataTypes) =/= length(Parameters) of
-                    true ->
-                        error({?MODULE, {parameters, length(ParametersDataTypes), length(Parameters)}});
-                    false ->
-                        erlang:raise(error, function_clause, Stacktrace)
-                end
-        end,
+    case length(ParametersDataTypes) =/= ParametersCount of
+        true ->
+            error({?MODULE, {parameters, length(ParametersDataTypes), ParametersCount}});
+        false ->
+            ok
+    end,
+    ParametersWithTypes = lists:zip(Parameters, lookup_type_infos(Conn, ParametersDataTypes, true)),
 
     ParametersValues = [encode_parameter(Parameter, TypeInfo)
                         || {Parameter, TypeInfo} <- ParametersWithTypes],
@@ -152,16 +183,18 @@ encode_bind_message(Conn=#conn{pool=Pool}, PortalName, StatementName, Parameters
 %% the value keeps all its digits and its scale, and a text that is not a
 %% number gets PostgreSQL's own error.
 %%
--spec encode_parameter(any(), #type_info{} | unknown_oid) -> iodata().
+-spec encode_parameter(any(), #type_info{} | {unknown_oid, pg_types:oid()}) -> iodata().
 encode_parameter(null, _Type) ->
     <<-1:32/integer>>;
+encode_parameter(_Parameter, {unknown_oid, Oid}) ->
+    error(unknown_oid_error(Oid));
 encode_parameter(Parameter, #type_info{typsend = <<"numeric_send">>}) when is_binary(Parameter) ->
     [<<(byte_size(Parameter)):32/integer>>, Parameter];
 encode_parameter(Parameter, TypeInfo) ->
     pg_types:encode(Parameter, TypeInfo).
 
 %% The format code of a parameter in the bind message: 0 for text, 1 for binary.
--spec parameter_format(any(), #type_info{} | unknown_oid) -> binary().
+-spec parameter_format(any(), #type_info{} | {unknown_oid, pg_types:oid()}) -> binary().
 parameter_format(Parameter, #type_info{typsend = <<"numeric_send">>}) when is_binary(Parameter) ->
     <<0:16/integer>>;
 parameter_format(_Parameter, _TypeInfo) ->
@@ -457,27 +490,27 @@ decode_row_description_message(<<Count:16/integer, Rest/binary>> = Payload, Conn
 decode_row_description_message(Payload, _, _) ->
     {error, {unknown_message, row_description, Payload}}.
 
-decode_row_description_message0(0, <<>>, _, _DecodeOpts, Acc) -> {ok, lists:reverse(Acc)};
-decode_row_description_message0(Count, Binary, Conn=#conn{pool=Pool}, DecodeOpts, Acc) ->
+%% the type infos of all fields are looked up at the end, so a row
+%% description with oids that have no type info loads the types again one
+%% time, not one time for each field
+decode_row_description_message0(0, <<>>, Conn, DecodeOpts, Acc) ->
+    Fields = lists:reverse(Acc),
+    TypeInfos = lookup_type_infos(Conn, [Oid || #row_description_field{data_type_oid=Oid} <- Fields],
+                                  not proplists:get_bool(no_reload_types, DecodeOpts)),
+    {ok, [Field#row_description_field{type_info=TypeInfo}
+          || {Field, TypeInfo} <- lists:zip(Fields, TypeInfos)]};
+decode_row_description_message0(Count, Binary, Conn, DecodeOpts, Acc) ->
     case decode_string(Binary) of
         {ok, FieldName, <<TableOid:32/integer, AttrNum:16/integer, DataTypeOid:32/integer,
                           DataTypeSize:16/integer, TypeModifier:32/integer, FormatCode:16/integer,
                           Tail/binary>>} ->
             case decode_format_code(FormatCode) of
                 {ok, Format} ->
-                    TypeInfo = case pg_types:lookup_type_info(Pool, DataTypeOid) of
-                                   unknown_oid ->
-                                       dream_postgres_driver_connection:reload_types(Conn),
-                                       pg_types:lookup_type_info(Pool, DataTypeOid);
-                                   T ->
-                                       T
-                               end,
                     Field = #row_description_field{
                         name = case proplists:get_value(column_name_as_atom, DecodeOpts, false) of
                                    true -> binary_to_atom(FieldName, utf8);
                                    _ -> FieldName
                                end,
-                        type_info = TypeInfo,
                         table_oid = TableOid,
                         attr_number = AttrNum,
                         data_type_oid = DataTypeOid,
@@ -609,6 +642,8 @@ decode_row0([], [], _OIDMap, _DecodeOptions, Acc) ->
     list_to_tuple(lists:reverse(Acc)).
 
 decode_value(_Desc, null, _OIDMap, _DecodeOptions) -> null;
+decode_value(#row_description_field{type_info={unknown_oid, Oid}}, _Value, _OIDMap, _DecodeOptions) ->
+    error(unknown_oid_error(Oid));
 decode_value(#row_description_field{type_info=TypeInfo,
                                     data_type_oid=_DataTypeOID,
                                     format=binary}, Value, _OIDMap, DecodeOptions) ->

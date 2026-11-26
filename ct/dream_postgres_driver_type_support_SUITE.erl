@@ -1,0 +1,734 @@
+-module(dream_postgres_driver_type_support_SUITE).
+
+%% The types of the pgvector and ltree extensions, the exact text of a
+%% numeric inside a range, a multirange or a composite (the decode option
+%% numeric_as_text), the reload of the types for an oid with no codec, and
+%% the error for a geometric value with a coordinate that is not finite.
+%%
+%% The group `versions' makes random values with a fixed seed (each test
+%% prints its seed) and makes each value go through the driver in both
+%% directions: the server reads an SQL expression and sends the value, the
+%% driver decodes it, and then sends the decoded term back as a parameter.
+%% The text that the server gives for the parameter must be the text that
+%% it gives for the expression. The group runs on each server of
+%% DREAM_POSTGRES_DRIVER_PORTS (see
+%% dream_postgres_driver_test_utils:version_pools/1), or on the default
+%% test server. Each server needs the extensions vector and ltree: the
+%% images of test/docker/Dockerfile have them.
+
+-compile(export_all).
+
+-include_lib("common_test/include/ct.hrl").
+-include_lib("stdlib/include/assert.hrl").
+
+-define(TEXT, #{decode_opts => [numeric_as_text]}).
+-define(RANDOM_VALUES, 1000).
+
+all() ->
+    [{group, pgvector}, {group, ltree}, {group, numeric_containers},
+     {group, reload}, {group, non_finite}, {group, versions}].
+
+groups() ->
+    [{pgvector, [], [vector_decode, vector_encode, halfvec_decode, halfvec_encode,
+                     sparsevec_decode, sparsevec_encode, sparsevec_unsorted_encode,
+                     vector_array, vector_bad_terms, vector_domain]},
+     {ltree, [], [ltree_decode, ltree_encode, lquery_round_trip, ltxtquery_round_trip,
+                  ltree_array, ltree_bad_terms]},
+     {numeric_containers, [], [numrange_text, numrange_default_unchanged, numrange_encode_text,
+                               numrange_encode_bad_text, nummultirange_text,
+                               composite_text, composite_default_unchanged, composite_encode_text,
+                               anonymous_record_text, nested_composite_text,
+                               array_of_ranges_text, array_of_composites_text,
+                               numeric_array_encode_text, range_domain_text]},
+     {reload, [], [new_type_read_and_send, unknown_oid_after_reload,
+                   unknown_oid_one_reload_for_many_columns, unknown_oid_parameter,
+                   unknown_oid_null_parameter]},
+     {non_finite, [], [point_nan, point_infinity, line_nan, lseg_nan, box_nan,
+                       path_nan, polygon_infinity, circle_infinity, array_of_points_nan,
+                       finite_values_unchanged]},
+     {versions, [], [random_vector, random_halfvec, random_sparsevec,
+                     random_ltree, random_lquery, random_ltxtquery,
+                     random_numrange, random_nummultirange, random_composite,
+                     random_numrange_array, random_anonymous_record,
+                     random_numeric_array_encode]}].
+
+init_per_suite(Config) ->
+    {ok, _} = application:ensure_all_started(dream_postgres_driver),
+    {ok, _} = dream_postgres_driver_sup:start_child(dream_postgres_driver_default,
+                                                    #{pool_size => 1,
+                                                      database => "test",
+                                                      user => "test",
+                                                      password => "password"}),
+    prepare(dream_postgres_driver_default),
+    Config.
+
+end_per_suite(_Config) ->
+    application:stop(dream_postgres_driver),
+    dream_postgres_driver_test_utils:clear_types(dream_postgres_driver_default),
+    ok.
+
+init_per_group(versions, Config) ->
+    Pools = dream_postgres_driver_test_utils:version_pools("type_support"),
+    [prepare(Pool) || Pool <- Pools, Pool =/= dream_postgres_driver_default],
+    [{pools, Pools} | Config];
+init_per_group(reload, Config) ->
+    %% call_count counts the calls of every process
+    erlang:trace_pattern({dream_postgres_driver_type_server, reload, 1}, true, [call_count]),
+    Config;
+init_per_group(_Group, Config) ->
+    Config.
+
+end_per_group(reload, _Config) ->
+    erlang:trace_pattern({dream_postgres_driver_type_server, reload, 1}, false, [call_count]),
+    ok;
+end_per_group(_Group, _Config) ->
+    ok.
+
+%% the extensions and the composite types of the tests, then a reload, so
+%% the tests do not depend on the reload of an unknown oid
+prepare(Pool) ->
+    [ok(query(Pool, Sql, [], #{}))
+     || Sql <- ["create extension if not exists vector",
+                "create extension if not exists ltree",
+                "drop type if exists support_outer, support_pair, support_price cascade",
+                "drop domain if exists support_embedding, support_price_range cascade",
+                "create type support_pair as (a numeric, b numeric(1000,20), c text, r numrange)",
+                "create type support_outer as (p support_pair, n numeric[])",
+                "create domain support_embedding as vector(3)",
+                "create domain support_price_range as numrange"]],
+    ok = dream_postgres_driver_test_utils:reload_types(Pool).
+
+ok(#{command := _}) ->
+    ok.
+
+%% pgvector, fixed values
+
+vector_decode(_Config) ->
+    ?assertEqual([{[1.0, -2.5, 0.0]}], rows("select '[1,-2.5,0]'::vector")).
+
+vector_encode(_Config) ->
+    ?assertEqual([{<<"[1,-2.5,0.125]">>}], rows("select $1::vector::text", [[1, -2.5, 0.125]])).
+
+halfvec_decode(_Config) ->
+    %% 0.1 is not a float2: the server keeps the nearest one
+    [{[1.0, 2.5, Near]}] = rows("select '[1,2.5,0.1]'::halfvec"),
+    ?assertEqual(<<0.1:16/float>>, <<Near:16/float>>).
+
+halfvec_encode(_Config) ->
+    ?assertEqual([{<<"[1,-2.5,65504]">>}], rows("select $1::halfvec::text", [[1.0, -2.5, 65504]])).
+
+sparsevec_decode(_Config) ->
+    ?assertEqual([{{sparse_vector, 5, [{1, 1.5}, {3, 2.0}]}, {sparse_vector, 3, []}}],
+                 rows("select '{1:1.5,3:2}/5'::sparsevec, '{}/3'::sparsevec")).
+
+sparsevec_encode(_Config) ->
+    ?assertEqual([{<<"{1:1.5,3:2}/5">>}],
+                 rows("select $1::sparsevec::text", [{sparse_vector, 5, [{1, 1.5}, {3, 2}]}])).
+
+%% the encode sorts the elements by index, as pgvector wants them
+sparsevec_unsorted_encode(_Config) ->
+    ?assertEqual([{<<"{2:1,4:-1}/4">>}],
+                 rows("select $1::sparsevec::text", [{sparse_vector, 4, [{4, -1.0}, {2, 1.0}]}])).
+
+vector_array(_Config) ->
+    Value = [[1.0, 2.0], null, [3.0, 4.0]],
+    ?assertEqual([{Value}], rows("select array['[1,2]'::vector, null, '[3,4]'::vector]")),
+    ?assertEqual([{<<"{\"[1,2]\",NULL,\"[3,4]\"}">>}], rows("select $1::vector[]::text", [Value])).
+
+vector_bad_terms(_Config) ->
+    [?assertMatch({error, #{error := badarg_encoding, value := Term}},
+                  dream_postgres_driver:query(["select $1::", Type], [Term]))
+     || {Type, Term} <- [{"vector", [1.0, x]},
+                         {"vector", <<"[1,2]">>},
+                         {"vector", [1.0e39]},
+                         {"halfvec", [70000.0]},
+                         {"sparsevec", [1.0]},
+                         {"sparsevec", {sparse_vector, 3, [{0, 1.0}]}},
+                         {"sparsevec", {sparse_vector, 3, [x]}}]],
+    %% a vector that pgvector refuses gets the error of pgvector
+    ?assertMatch({error, {pgsql_error, #{code := <<"22000">>}}},
+                 dream_postgres_driver:query("select $1::vector", [[]])),
+    ?assertEqual([{1}], rows("select 1")).
+
+vector_domain(_Config) ->
+    ?assertEqual([{[1.0, 2.0, 3.0]}], rows("select '[1,2,3]'::support_embedding")),
+    ?assertEqual([{<<"[1,2,3]">>}], rows("select $1::support_embedding::text", [[1, 2, 3]])).
+
+%% ltree, fixed values
+
+ltree_decode(_Config) ->
+    ?assertEqual([{<<"Top.Science.Astronomy">>, <<>>}],
+                 rows("select 'Top.Science.Astronomy'::ltree, ''::ltree")).
+
+ltree_encode(_Config) ->
+    ?assertEqual([{true, <<"a.b-c.d_e">>}],
+                 rows("select $1::ltree <@ 'a'::ltree, $1::ltree::text", [<<"a.b-c.d_e">>])).
+
+lquery_round_trip(_Config) ->
+    [{Query}] = rows("select '*.!foo@|bar*{1,2}.baz%'::lquery"),
+    ?assertEqual(rows("select '*.!foo@|bar*{1,2}.baz%'::lquery::text"),
+                 rows("select $1::lquery::text", [Query])).
+
+ltxtquery_round_trip(_Config) ->
+    [{Query}] = rows("select 'Europe & (Russia* | !Asia@)'::ltxtquery"),
+    ?assertEqual(rows("select 'Europe & (Russia* | !Asia@)'::ltxtquery::text"),
+                 rows("select $1::ltxtquery::text", [Query])),
+    ?assertEqual([{true}], rows("select 'Europe.Russia'::ltree @ $1::ltxtquery", [Query])).
+
+ltree_array(_Config) ->
+    ?assertEqual([{[<<"a.b">>, null]}], rows("select array['a.b'::ltree, null]")),
+    ?assertEqual([{<<"{a.b,NULL}">>}], rows("select $1::ltree[]::text", [[<<"a.b">>, null]])).
+
+ltree_bad_terms(_Config) ->
+    ?assertMatch({error, #{error := badarg_encoding}},
+                 dream_postgres_driver:query("select $1::ltree", [1])),
+    %% a text that ltree refuses gets the error of ltree
+    ?assertMatch({error, {pgsql_error, #{code := <<"42601">>}}},
+                 dream_postgres_driver:query("select $1::ltree", [<<"a..b">>])),
+    ?assertEqual([{1}], rows("select 1")).
+
+%% numeric inside ranges, multiranges and composites, fixed values
+
+numrange_text(_Config) ->
+    ?assertEqual([{{{<<"1.50">>, <<"12345678901234567890.123456789">>}, {true, false}},
+                   {{unbound, <<"-0.00010">>}, {false, true}},
+                   empty}],
+                 rows("select numrange(1.50, 12345678901234567890.123456789), "
+                      "numrange(null, -0.00010, '(]'), 'empty'::numrange", [], ?TEXT)).
+
+numrange_default_unchanged(_Config) ->
+    ?assertEqual([{{{1.5, 2.5}, {true, false}}, {1.5, 2.5, <<"x">>, null}}],
+                 rows("select numrange(1.50, 2.5), row(1.50, 2.5, 'x', null)::support_pair")).
+
+%% a binary bound is the exact text of the number, in binary form
+numrange_encode_text(_Config) ->
+    Range = {{<<"1.50">>, <<"12345678901234567890.123456789">>}, {true, false}},
+    ?assertEqual([{<<"[1.50,12345678901234567890.123456789)">>}],
+                 rows("select $1::numrange::text", [Range])),
+    ?assertEqual([{<<"[-0.001,1000.5]">>}],
+                 rows("select $1::numrange::text", [{{<<" -1e-3 ">>, <<"1_000.5">>}, {true, true}}])),
+    ?assertEqual([{<<"(-Infinity,Infinity)">>}],
+                 rows("select $1::numrange::text", [{{<<"-Infinity">>, <<"inf">>}, {false, false}}])).
+
+numrange_encode_bad_text(_Config) ->
+    [?assertMatch({error, #{error := badarg_encoding, value := Text}},
+                  dream_postgres_driver:query("select $1::numrange", [{{Text, <<"2">>}, {true, false}}]))
+     || Text <- [<<"abc">>, <<"0x1F">>, <<"1__0">>, <<"_1">>, <<"1e">>, <<".">>, <<"">>, <<"1.2.3">>]],
+    ?assertEqual([{1}], rows("select 1")).
+
+nummultirange_text(_Config) ->
+    ?assertEqual([{[{{<<"1.50">>, <<"2.000">>}, {true, false}}, {{<<"3">>, unbound}, {true, false}}]}],
+                 rows("select nummultirange(numrange(1.50, 2.000), numrange(3, null))", [], ?TEXT)),
+    ?assertEqual([{<<"{[1.50,2.000),[3,)}">>}],
+                 rows("select $1::nummultirange::text",
+                      [[{{<<"1.50">>, <<"2.000">>}, {true, false}}, {{<<"3">>, unbound}, {true, false}}]])).
+
+composite_text(_Config) ->
+    ?assertEqual([{{<<"1.50">>, <<"2.50000000000000000000">>, <<"x">>,
+                    {{<<"0.1">>, <<"0.20">>}, {true, false}}}}],
+                 rows("select row(1.50, 2.5, 'x', numrange(0.1, 0.20))::support_pair", [], ?TEXT)).
+
+composite_default_unchanged(_Config) ->
+    ?assertEqual([{{1.5, 2.5, null, {{0.1, 0.2}, {true, false}}}}],
+                 rows("select row(1.50, 2.5, null, numrange(0.1, 0.20))::support_pair")).
+
+composite_encode_text(_Config) ->
+    Value = {<<"123456789012345678901234567890.5">>, <<"1.5">>, <<"a \"b\", c">>,
+             {{<<"1">>, <<"2.50">>}, {true, false}}},
+    ?assertEqual([{<<"(123456789012345678901234567890.5,1.50000000000000000000,\"a \"\"b\"\", c\",\"[1,2.50)\")">>}],
+                 rows("select $1::support_pair::text", [Value])).
+
+%% an anonymous record has no field types in its type info
+anonymous_record_text(_Config) ->
+    ?assertEqual([{{<<"1.50">>, 2, {{<<"1.0">>, <<"2">>}, {true, false}}, null}}],
+                 rows("select row(1.50, 2, numrange(1.0, 2), null::numeric)", [], ?TEXT)),
+    ?assertEqual([{{1.5, 2}}], rows("select row(1.50, 2)")).
+
+nested_composite_text(_Config) ->
+    ?assertEqual([{{{<<"1.0">>, null, null, null}, [<<"2.50">>, null]}}],
+                 rows("select row(row(1.0, null, null, null)::support_pair, "
+                      "array[2.50, null])::support_outer", [], ?TEXT)),
+    Value = {{<<"1.0">>, null, null, null}, [<<"2.50">>, null]},
+    ?assertEqual([{<<"(\"(1.0,,,)\",\"{2.50,NULL}\")">>}],
+                 rows("select $1::support_outer::text", [Value])).
+
+array_of_ranges_text(_Config) ->
+    Value = [{{<<"1.50">>, <<"2">>}, {true, false}}, null, empty],
+    ?assertEqual([{Value}],
+                 rows("select array[numrange(1.50, 2), null, 'empty']", [], ?TEXT)),
+    ?assertEqual([{<<"{\"[1.50,2)\",NULL,empty}">>}],
+                 rows("select $1::numrange[]::text", [Value])).
+
+array_of_composites_text(_Config) ->
+    Value = [{<<"1.50">>, null, <<"x">>, null}, null],
+    ?assertEqual([{Value}],
+                 rows("select array[row(1.50, null, 'x', null)::support_pair, null]", [], ?TEXT)),
+    ?assertEqual([{<<"{\"(1.50,,x,)\",NULL}">>}],
+                 rows("select $1::support_pair[]::text", [Value])).
+
+%% the elements of a numeric array are exact too
+numeric_array_encode_text(_Config) ->
+    ?assertEqual([{<<"{1.50,NULL,NaN,-Infinity,0.000,123456789012345678901234567890}">>}],
+                 rows("select $1::numeric[]::text",
+                      [[<<"1.50">>, null, <<"nan">>, <<"-inf">>, <<"-0.000">>,
+                        <<"123456789012345678901234567890">>]])).
+
+range_domain_text(_Config) ->
+    ?assertEqual([{{{<<"1.50">>, <<"2">>}, {true, false}}}],
+                 rows("select numrange(1.50, 2)::support_price_range", [], ?TEXT)).
+
+%% the reload of the types
+
+%% a type made after the pool loaded its types works without a restart,
+%% after one reload
+new_type_read_and_send(_Config) ->
+    Type = ["support_mood_", integer_to_list(erlang:unique_integer([positive]))],
+    ok(query(dream_postgres_driver_default, ["create type ", Type, " as enum ('happy', 'sad')"], [], #{})),
+    reset_reloads(),
+    ?assertEqual([{<<"sad">>}], rows(["select 'sad'::", Type])),
+    ?assertEqual([{<<"happy">>}], rows(["select $1::", Type, "::text"], [<<"happy">>])),
+    ?assertEqual(1, reloads()).
+
+%% pg_node_tree has a send function and no codec
+unknown_oid_after_reload(_Config) ->
+    reset_reloads(),
+    ?assertEqual({error, #{error => unknown_oid,
+                           module => dream_postgres_driver_protocol,
+                           oid => 194}},
+                 dream_postgres_driver:query("select ev_action from pg_rewrite limit 1")),
+    ?assertEqual(1, reloads()),
+    ?assertEqual("No codec for the type with oid 194, also after the types were loaded again",
+                 lists:flatten(dream_postgres_driver:format_error(
+                                 #{error => unknown_oid, module => dream_postgres_driver_protocol,
+                                   oid => 194}))),
+    %% the connection stays usable
+    ?assertEqual([{1}], rows("select 1")).
+
+unknown_oid_one_reload_for_many_columns(_Config) ->
+    reset_reloads(),
+    ?assertMatch({error, #{error := unknown_oid, oid := 194}},
+                 dream_postgres_driver:query("select ev_action, ev_qual, ev_action from pg_rewrite limit 1")),
+    ?assertEqual(1, reloads()).
+
+unknown_oid_parameter(_Config) ->
+    reset_reloads(),
+    ?assertMatch({error, #{error := unknown_oid, oid := 194}},
+                 dream_postgres_driver:query("select $1::pg_node_tree is null", [<<"x">>])),
+    ?assertEqual(1, reloads()),
+    ?assertEqual([{1}], rows("select 1")).
+
+%% a NULL needs no codec
+unknown_oid_null_parameter(_Config) ->
+    reset_reloads(),
+    ?assertEqual([{true}], rows("select $1::pg_node_tree is null", [null])),
+    ?assertEqual(1, reloads()).
+
+%% geometric values with a coordinate that is not finite
+
+point_nan(_Config) ->
+    non_finite("select point('NaN'::float8, 1)", <<"point">>).
+
+point_infinity(_Config) ->
+    non_finite("select point('-Infinity'::float8, 1)", <<"point">>).
+
+line_nan(_Config) ->
+    non_finite("select '{NaN,1,2}'::line", <<"line">>).
+
+lseg_nan(_Config) ->
+    non_finite("select lseg(point('NaN', 0), point(1, 1))", <<"lseg">>).
+
+box_nan(_Config) ->
+    non_finite("select box(point('NaN', 0), point(1, 1))", <<"box">>).
+
+path_nan(_Config) ->
+    non_finite("select '[(0,0),(NaN,1)]'::path", <<"path">>).
+
+polygon_infinity(_Config) ->
+    non_finite("select '((0,0),(Infinity,1),(1,0))'::polygon", <<"polygon">>).
+
+circle_infinity(_Config) ->
+    non_finite("select '<(0,0),Infinity>'::circle", <<"circle">>).
+
+array_of_points_nan(_Config) ->
+    non_finite("select array[point(1, 1), point('NaN', 0)]", <<"point">>).
+
+finite_values_unchanged(_Config) ->
+    ?assertEqual([{#{x => 1.0, y => 2.0},
+                   #{a => 1.0, b => -1.0, c => 0.0},
+                   #{point1 => #{x => 0.0, y => 0.0}, point2 => #{x => 1.0, y => 1.0}},
+                   #{point1 => #{x => 1.0, y => 1.0}, point2 => #{x => 0.0, y => 0.0}},
+                   #{open => true, points => [#{x => 0.0, y => 0.0}, #{x => 1.0, y => 1.0}]},
+                   #{vertices => [#{x => 0.0, y => 0.0}, #{x => 1.0, y => 1.0}, #{x => 1.0, y => 0.0}]},
+                   #{center => #{x => 0.0, y => 0.0}, radius => 2.0}}],
+                 rows("select point(1, 2), '{1,-1,0}'::line, lseg(point(0,0), point(1,1)), "
+                      "box(point(0,0), point(1,1)), '[(0,0),(1,1)]'::path, "
+                      "'((0,0),(1,1),(1,0))'::polygon, '<(0,0),2>'::circle")).
+
+non_finite(Query, Type) ->
+    ?assertMatch({error, #{error := badarg_decoding,
+                           reason := non_finite_coordinate,
+                           type := Type}},
+                 dream_postgres_driver:query(Query)),
+    {error, Error} = dream_postgres_driver:query(Query),
+    ?assertEqual("Error decoding type " ++ binary_to_list(Type)
+                 ++ ". A coordinate is NaN or infinite, which an Erlang float cannot hold.",
+                 lists:flatten(dream_postgres_driver:format_error(Error))),
+    %% the connection stays usable
+    ?assertEqual([{1}], rows("select 1")).
+
+%% random values on each version
+
+random_vector(Config) ->
+    seed(Config, {1, 2, 3}),
+    Values = [random_float_list(random_dimensions(), fun random_float4/0) || _ <- seq()],
+    round_trips(Config, "vector", [vector_literal(V) || V <- Values], Values).
+
+random_halfvec(Config) ->
+    seed(Config, {4, 5, 6}),
+    Values = [random_float_list(random_dimensions(), fun random_float2/0) || _ <- seq()],
+    round_trips(Config, "halfvec", [vector_literal(V) || V <- Values], Values).
+
+random_sparsevec(Config) ->
+    seed(Config, {7, 8, 9}),
+    Values = [sparsevec_value() || _ <- seq()],
+    round_trips(Config, "sparsevec", [sparsevec_literal(V) || V <- Values], Values).
+
+random_ltree(Config) ->
+    seed(Config, {10, 11, 12}),
+    Values = [ltree_value() || _ <- seq()],
+    round_trips(Config, "ltree", [quote(V) || V <- Values], Values).
+
+random_lquery(Config) ->
+    seed(Config, {13, 14, 15}),
+    round_trips(Config, "lquery", [quote(lquery_value()) || _ <- seq()], none).
+
+random_ltxtquery(Config) ->
+    seed(Config, {16, 17, 18}),
+    round_trips(Config, "ltxtquery", [quote(ltxtquery_expression(3)) || _ <- seq()], none).
+
+random_numrange(Config) ->
+    seed(Config, {19, 20, 21}),
+    round_trips(Config, "numrange", [numrange_expression() || _ <- seq()], none, ?TEXT).
+
+random_nummultirange(Config) ->
+    seed(Config, {22, 23, 24}),
+    Expressions = [["nummultirange(", lists:join(", ", [numrange_expression() || _ <- lists:seq(1, rand:uniform(5) - 1)]), ")"]
+                   || _ <- seq()],
+    round_trips(Config, "nummultirange", Expressions, none, ?TEXT).
+
+random_composite(Config) ->
+    seed(Config, {25, 26, 27}),
+    Expressions = [["row(", random_numeric_or_null(), ", ", random_typmod_numeric_or_null(), ", ",
+                    random_text_or_null(), ", ", numrange_expression(), ")::support_pair"]
+                   || _ <- seq()],
+    round_trips(Config, "support_pair", Expressions, none, ?TEXT),
+    Outer = [["row(", E, ", array[", random_numeric_or_null(), ", ", random_numeric_or_null(), "])"]
+             || E <- lists:sublist(Expressions, ?RANDOM_VALUES div 4)],
+    round_trips(Config, "support_outer", Outer, none, ?TEXT).
+
+random_numrange_array(Config) ->
+    seed(Config, {28, 29, 30}),
+    Expressions = [["array[", lists:join(", ", [case rand:uniform(5) of
+                                                     1 -> "null";
+                                                     _ -> numrange_expression()
+                                                 end || _ <- lists:seq(1, rand:uniform(4))]), "]"]
+                   || _ <- lists:seq(1, ?RANDOM_VALUES div 4)],
+    round_trips(Config, "numrange[]", Expressions, none, ?TEXT),
+    Composites = [["array[row(", random_numeric_or_null(), ", null, null, ", numrange_expression(),
+                   ")::support_pair, null]"] || _ <- lists:seq(1, ?RANDOM_VALUES div 4)],
+    round_trips(Config, "support_pair[]", Composites, none, ?TEXT).
+
+%% an anonymous record cannot be a parameter, so only the decode: each
+%% field is the text of the server
+random_anonymous_record(Config) ->
+    seed(Config, {31, 32, 33}),
+    Pairs = [{random_numeric(), random_numeric()} || _ <- seq()],
+    [begin
+         Mismatches = lists:append(
+                        [[{Row, Text} || {Row, Text} <- [{R, {T1, T2}} || {R, T1, T2} <- Rows],
+                                         Row =/= Text]
+                         || Batch <- batches(Pairs, 100),
+                            Rows <- [rows_on(Pool,
+                                             ["select row(a, b), a::text, b::text from (values ",
+                                              lists:join(", ", [["(", A, ", ", B, ")"] || {A, B} <- Batch]),
+                                              ") t(a, b)"], [], ?TEXT)]]),
+         ct:pal("~p: ~p anonymous records decoded, ~p mismatches", [Pool, length(Pairs), length(Mismatches)]),
+         ?assertEqual([], lists:sublist(Mismatches, 5))
+     end || Pool <- ?config(pools, Config)],
+    ok.
+
+%% the exact binary form of a numeric text (an array element goes in
+%% binary form): each text, read as a parameter, is the text the server
+%% reads from the same literal
+random_numeric_array_encode(Config) ->
+    seed(Config, {34, 35, 36}),
+    Texts = [list_to_binary(dream_postgres_driver_numeric_SUITE:random_text()) || _ <- seq()],
+    [begin
+         Mismatches = lists:append(
+                        [begin
+                             [{Param}] = rows_on(Pool, "select $1::numeric[]::text", [Batch], #{}),
+                             [{Literal}] = rows_on(Pool, ["select array[",
+                                                          lists:join(", ", [["'", T, "'::numeric"] || T <- Batch]),
+                                                          "]::text"], [], #{}),
+                             [{Batch, Param, Literal} || Param =/= Literal]
+                         end || Batch <- batches(Texts, 100)]),
+         ct:pal("~p: ~p numeric texts encoded, ~p mismatches", [Pool, length(Texts), length(Mismatches)]),
+         ?assertEqual([], Mismatches)
+     end || Pool <- ?config(pools, Config)],
+    ok.
+
+%% the round trip
+
+round_trips(Config, Type, Expressions, Expected) ->
+    round_trips(Config, Type, Expressions, Expected, #{}).
+
+%% for each pool: the server reads each expression as Type and the driver
+%% decodes it (the decoded term must be the expected term, when there is
+%% one), then each decoded term goes back as a parameter, and the text of
+%% the server for the parameter must be its text for the expression
+round_trips(Config, Type, Expressions, Expected, Options) ->
+    [round_trip(Pool, Type, Expressions, Expected, Options) || Pool <- ?config(pools, Config)],
+    ok.
+
+round_trip(Pool, Type, Expressions, Expected, Options) ->
+    Decoded = lists:append(
+                [rows_on(Pool, ["select v, v::text from (values ",
+                                lists:join(", ", [["((", E, ")::", Type, ")"] || E <- Batch]),
+                                ") t(v)"], [], Options)
+                 || Batch <- batches(Expressions, 100)]),
+    DecodeMismatches = case Expected of
+                           none -> [];
+                           _ -> [{E, D} || {E, {D, _}} <- lists:zip(Expected, Decoded), E =/= D]
+                       end,
+    EncodeMismatches = lists:append(
+                         [begin
+                              Params = [D || {D, _} <- Batch],
+                              Select = lists:join(", ", [["$", integer_to_list(N), "::", Type, "::text"]
+                                                         || N <- lists:seq(1, length(Batch))]),
+                              [Texts] = rows_on(Pool, ["select ", Select], Params, #{}),
+                              [{D, T, S} || {{D, T}, S} <- lists:zip(Batch, tuple_to_list(Texts)), T =/= S]
+                          end || Batch <- batches(Decoded, 100)]),
+    ct:pal("~p ~s: ~p values, ~p decode mismatches, ~p encode mismatches",
+           [Pool, Type, length(Decoded), length(DecodeMismatches), length(EncodeMismatches)]),
+    ?assertEqual({[], []}, {lists:sublist(DecodeMismatches, 5), lists:sublist(EncodeMismatches, 5)}),
+    ?assertEqual(length(Expressions), length(Decoded)).
+
+%% a batch holds at most Size values and about 2 MB of SQL
+batches([], _Size) ->
+    [];
+batches(List, Size) ->
+    {Batch, Rest} = take(List, Size, 2000000, []),
+    [Batch | batches(Rest, Size)].
+
+take([], _, _, Acc) ->
+    {lists:reverse(Acc), []};
+take(List, 0, _, Acc) ->
+    {lists:reverse(Acc), List};
+take([H | T], N, Bytes, Acc) ->
+    Size = erlang:external_size(H),
+    case Acc =/= [] andalso Size > Bytes of
+        true -> {lists:reverse(Acc), [H | T]};
+        false -> take(T, N - 1, Bytes - Size, [H | Acc])
+    end.
+
+seed(_Config, Seed) ->
+    ct:pal("seed ~p", [Seed]),
+    rand:seed(exsss, Seed).
+
+seq() ->
+    lists:seq(1, ?RANDOM_VALUES).
+
+%% random pgvector values
+
+%% 1 dimension, a few, 768 and 16000 (the most that pgvector stores)
+random_dimensions() ->
+    case rand:uniform(100) of
+        N when N =< 20 -> 1;
+        N when N =< 75 -> rand:uniform(64);
+        N when N =< 97 -> 768;
+        _ -> 16000
+    end.
+
+random_float_list(Dimensions, Random) ->
+    [Random() || _ <- lists:seq(1, Dimensions)].
+
+%% a float that a float4 holds exactly: a 24-bit mantissa times a power of 2
+random_float4() ->
+    case rand:uniform(20) of
+        1 -> 0.0;
+        _ -> sign_float((rand:uniform(1 bsl 24) - 1) * math:pow(2, rand:uniform(100) - 70))
+    end.
+
+%% a float that a float2 holds exactly and that is not too large
+random_float2() ->
+    case rand:uniform(20) of
+        1 -> 0.0;
+        _ -> sign_float((1023 + rand:uniform(1024)) * math:pow(2, rand:uniform(30) - 25))
+    end.
+
+sign_float(F) ->
+    case rand:uniform(2) of
+        1 -> F;
+        2 -> -F
+    end.
+
+vector_literal(Values) ->
+    ["'[", lists:join(",", [float_to_list(F, [short]) || F <- Values]), "]'"].
+
+sparsevec_value() ->
+    Dimensions = case rand:uniform(4) of
+                     1 -> rand:uniform(10);
+                     2 -> rand:uniform(1000);
+                     _ -> rand:uniform(1000000)
+                 end,
+    Count = min(Dimensions, case rand:uniform(20) of
+                                1 -> 0;
+                                2 -> rand:uniform(1000);
+                                _ -> rand:uniform(64)
+                            end),
+    Indices = lists:usort([rand:uniform(Dimensions) || _ <- lists:seq(1, Count)]),
+    {sparse_vector, Dimensions, [{I, nonzero_float4()} || I <- Indices]}.
+
+nonzero_float4() ->
+    case random_float4() of
+        Zero when Zero == 0 -> nonzero_float4();
+        F -> F
+    end.
+
+sparsevec_literal({sparse_vector, Dimensions, Elements}) ->
+    ["'{", lists:join(",", [[integer_to_list(I), ":", float_to_list(F, [short])] || {I, F} <- Elements]),
+     "}/", integer_to_list(Dimensions), "'"].
+
+%% random ltree values
+
+ltree_value() ->
+    iolist_to_binary(lists:join(".", [random_label() || _ <- lists:seq(1, rand:uniform(8) - 1)])).
+
+random_label() ->
+    Size = case rand:uniform(50) of
+               1 -> rand:uniform(1000);
+               _ -> rand:uniform(12)
+           end,
+    Chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",
+    [lists:nth(rand:uniform(length(Chars)), Chars) || _ <- lists:seq(1, Size)].
+
+short_label() ->
+    Chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",
+    [lists:nth(rand:uniform(length(Chars)), Chars) || _ <- lists:seq(1, rand:uniform(8))].
+
+lquery_value() ->
+    iolist_to_binary(lists:join(".", [random_lquery_level() || _ <- lists:seq(1, rand:uniform(5))])).
+
+random_lquery_level() ->
+    case rand:uniform(4) of
+        1 -> ["*", random_quantifier()];
+        _ -> [case rand:uniform(4) of 1 -> "!"; _ -> "" end,
+              lists:join("|", [[short_label(), random_modifiers()] || _ <- lists:seq(1, rand:uniform(3))]),
+              case rand:uniform(4) of 1 -> random_quantifier(); _ -> "" end]
+    end.
+
+random_quantifier() ->
+    N = rand:uniform(5) - 1,
+    M = N + rand:uniform(5) - 1,
+    case rand:uniform(5) of
+        1 -> "";
+        2 -> ["{", integer_to_list(N), "}"];
+        3 -> ["{", integer_to_list(N), ",}"];
+        4 -> ["{,", integer_to_list(M), "}"];
+        5 -> ["{", integer_to_list(N), ",", integer_to_list(M), "}"]
+    end.
+
+random_modifiers() ->
+    [M || M <- "@*%", rand:uniform(3) =:= 1].
+
+ltxtquery_expression(0) ->
+    [short_label(), random_modifiers()];
+ltxtquery_expression(Depth) ->
+    case rand:uniform(5) of
+        1 -> ["!", ltxtquery_expression(Depth - 1)];
+        2 -> ["(", ltxtquery_expression(Depth - 1), ")"];
+        3 -> [ltxtquery_expression(Depth - 1), " & ", ltxtquery_expression(Depth - 1)];
+        4 -> [ltxtquery_expression(Depth - 1), " | ", ltxtquery_expression(Depth - 1)];
+        5 -> ltxtquery_expression(0)
+    end.
+
+quote(Text) ->
+    ["'", string:replace(Text, "'", "''", all), "'"].
+
+%% random numeric containers
+
+random_numeric() ->
+    ["'", dream_postgres_driver_numeric_SUITE:random_finite_text(), "'::numeric"].
+
+random_numeric_or_null() ->
+    case rand:uniform(8) of
+        1 -> "null::numeric";
+        2 -> "'NaN'::numeric";
+        3 -> "'-Infinity'::numeric";
+        _ -> random_numeric()
+    end.
+
+%% numeric(1000,20) holds NaN but not an infinity
+random_typmod_numeric_or_null() ->
+    case rand:uniform(8) of
+        1 -> "null::numeric";
+        2 -> "'NaN'::numeric";
+        _ -> random_numeric()
+    end.
+
+random_bound() ->
+    case rand:uniform(12) of
+        1 -> "null::numeric";
+        2 -> "'Infinity'::numeric";
+        3 -> "'-Infinity'::numeric";
+        _ -> random_numeric()
+    end.
+
+numrange_expression() ->
+    case rand:uniform(15) of
+        1 ->
+            "'empty'::numrange";
+        _ ->
+            A = random_bound(),
+            B = random_bound(),
+            Flags = lists:nth(rand:uniform(4), ["'[]'", "'[)'", "'(]'", "'()'"]),
+            ["numrange(least(", A, ", ", B, "), greatest(", A, ", ", B, "), ", Flags, ")"]
+    end.
+
+random_text_or_null() ->
+    case rand:uniform(5) of
+        1 -> "null";
+        _ ->
+            Chars = "ab ,\"'()\\{}",
+            quote([lists:nth(rand:uniform(length(Chars)), Chars) || _ <- lists:seq(1, rand:uniform(10) - 1)])
+    end.
+
+%% helpers
+
+rows(Query) ->
+    rows(Query, []).
+
+rows(Query, Params) ->
+    rows(Query, Params, #{}).
+
+rows(Query, Params, Options) ->
+    rows_on(dream_postgres_driver_default, Query, Params, Options).
+
+rows_on(Pool, Query, Params, Options) ->
+    case query(Pool, Query, Params, Options) of
+        #{rows := Rows} ->
+            Rows;
+        Other ->
+            Text = iolist_to_binary(Query),
+            ct:fail({query_failed, binary:part(Text, 0, min(300, byte_size(Text))), Other})
+    end.
+
+query(Pool, Query, Params, Options) ->
+    dream_postgres_driver:query(Query, Params, Options#{pool => Pool}).
+
+reset_reloads() ->
+    erlang:trace_pattern({dream_postgres_driver_type_server, reload, 1}, restart, [call_count]).
+
+reloads() ->
+    {call_count, Count} = erlang:trace_info({dream_postgres_driver_type_server, reload, 1}, call_count),
+    Count.

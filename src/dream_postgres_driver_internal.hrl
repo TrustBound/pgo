@@ -321,7 +321,8 @@
 -record(row_description_field, {
     name :: iodata(),
     table_oid :: oid(),
-    type_info :: tuple(),
+    %% undefined until the type infos of all fields of the message are looked up
+    type_info :: tuple() | undefined,
     attr_number :: integer(),
     data_type_oid :: oid(),
     data_type_size :: integer(),

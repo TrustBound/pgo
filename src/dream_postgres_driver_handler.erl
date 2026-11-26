@@ -543,7 +543,8 @@ extended_query(Conn=#conn{socket=Socket,
                   DataTypes when is_list(DataTypes) ->
                       case encode_bind_describe_execute(Conn, Parameters, DataTypes) of
                           {ok, BindExecute} ->
-                              {ok, [ParseMessage, BindExecute], parse_complete};
+                              {ok, [ParseMessage, BindExecute], parse_complete,
+                               after_bind_options(Pool, DataTypes, DecodeOptions)};
                           {_, _} = Error ->
                               Error
                       end;
@@ -551,20 +552,27 @@ extended_query(Conn=#conn{socket=Socket,
                       DescribeStatementMessage = dream_postgres_driver_protocol:encode_describe_message(statement, ""),
                       FlushMessage = dream_postgres_driver_protocol:encode_flush_message(),
                       LoopState0 = {parse_complete_with_params, Query, Parameters},
-                      {ok, [ParseMessage, DescribeStatementMessage, FlushMessage], LoopState0}
+                      {ok, [ParseMessage, DescribeStatementMessage, FlushMessage], LoopState0,
+                       DecodeOptions}
 
               end,
     Result = case PacketT of
-        {ok, SinglePacket, LoopState} ->
+        {ok, SinglePacket, LoopState, LoopDecodeOptions} ->
             case SocketModule:send(Socket, SinglePacket) of
                 ok ->
                     try
                         receive_loop(LoopState,
                                      PerRowFun,
                                      Acc0,
-                                     DecodeOptions,
+                                     LoopDecodeOptions,
                                      Conn)
                     catch
+                        error:DecodeError=#{error := Tag} when Tag =:= badarg_decoding;
+                                                               Tag =:= unknown_oid ->
+                            %% a value that the driver cannot decode is an
+                            %% error of the query, and the connection stays
+                            %% usable
+                            flush_until_ready_for_query({error, DecodeError}, Conn);
                         Class:Reason:Stacktrace ->
                             %% flush so we can reuse this connection then reraise exception
                             flush_until_ready_for_query(error, Conn),
@@ -602,11 +610,28 @@ encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes) ->
             {Class, Exception}
     end.
 
+%% The decode options for the rest of a query after its bind. When a
+%% parameter has an oid with no type info, the bind loads the types again,
+%% so the row description of the same query does not load them again: a
+%% query loads the types at most one time.
+after_bind_options(Pool, ParameterDataTypes, DecodeOptions) ->
+    case lists:any(fun(Oid) -> pg_types:lookup_type_info(Pool, Oid) =:= unknown_oid end,
+                   ParameterDataTypes) of
+        true -> [no_reload_types | DecodeOptions];
+        false -> DecodeOptions
+    end.
+
 -spec receive_loop(extended_query_loop_state(), dream_postgres_driver:decode_fun(), list(), list(), dream_postgres_driver:conn())
                   -> dream_postgres_driver:result().
 receive_loop(LoopState, DecodeFun, Acc0, DecodeOptions, Conn=#conn{socket=Socket,
                                                                    socket_module=SocketModule}) ->
-    case receive_message(SocketModule, Socket, Conn, DecodeOptions) of
+    %% the row description before the bind is not used (its format codes
+    %% are not set), so its oids do not load the types again
+    ReceiveOptions = case LoopState of
+                         pre_bind_row_description -> [no_reload_types | DecodeOptions];
+                         _ -> DecodeOptions
+                     end,
+    case receive_message(SocketModule, Socket, Conn, ReceiveOptions) of
         {ok, Message} ->
             receive_loop0(Message, LoopState, DecodeFun, Acc0, DecodeOptions, Conn);
         {error, _} = ReceiveError ->
@@ -638,7 +663,8 @@ receive_loop0(#parameter_description{data_types=ParameterDataTypes},
         {ok, SinglePacket} ->
             case SocketModule:send(Socket, SinglePacket) of
                 ok ->
-                    receive_loop(pre_bind_row_description, DecodeFun, Acc0, DecodeOptions, Conn);
+                    receive_loop(pre_bind_row_description, DecodeFun, Acc0,
+                                 after_bind_options(Pool, ParameterDataTypes, DecodeOptions), Conn);
                 {error, _} = SendError ->
                     SendError
             end;
