@@ -125,56 +125,65 @@ ok(#{command := _}) ->
 
 %% pgvector, fixed values
 
+f4(Floats) -> << <<F:32/float>> || F <- Floats >>.
+f2(Floats) -> << <<F:16/float>> || F <- Floats >>.
+i4(Ints) -> << <<I:32>> || I <- Ints >>.
+
 vector_decode(_Config) ->
-    ?assertEqual([{[1.0, -2.5, 0.0]}], rows("select '[1,-2.5,0]'::vector")).
+    ?assertEqual([{f4([1.0, -2.5, 0.0])}], rows("select '[1,-2.5,0]'::vector")).
 
 vector_encode(_Config) ->
-    ?assertEqual([{<<"[1,-2.5,0.125]">>}], rows("select $1::vector::text", [[1, -2.5, 0.125]])).
+    ?assertEqual([{<<"[1,-2.5,0.125]">>}], rows("select $1::vector::text", [f4([1, -2.5, 0.125])])).
 
 halfvec_decode(_Config) ->
     %% 0.1 is not a float2: the server keeps the nearest one
-    [{[1.0, 2.5, Near]}] = rows("select '[1,2.5,0.1]'::halfvec"),
-    ?assertEqual(<<0.1:16/float>>, <<Near:16/float>>).
+    ?assertEqual([{f2([1.0, 2.5, 0.1])}], rows("select '[1,2.5,0.1]'::halfvec")).
 
 halfvec_encode(_Config) ->
-    ?assertEqual([{<<"[1,-2.5,65504]">>}], rows("select $1::halfvec::text", [[1.0, -2.5, 65504]])).
+    ?assertEqual([{<<"[1,-2.5,65504]">>}], rows("select $1::halfvec::text", [f2([1.0, -2.5, 65504])])).
 
 sparsevec_decode(_Config) ->
-    ?assertEqual([{{sparse_vector, 5, [{1, 1.5}, {3, 2.0}]}, {sparse_vector, 3, []}}],
+    ?assertEqual([{{sparse_vector, 5, i4([0, 2]), f4([1.5, 2.0])}, {sparse_vector, 3, <<>>, <<>>}}],
                  rows("select '{1:1.5,3:2}/5'::sparsevec, '{}/3'::sparsevec")).
 
 sparsevec_encode(_Config) ->
     ?assertEqual([{<<"{1:1.5,3:2}/5">>}],
-                 rows("select $1::sparsevec::text", [{sparse_vector, 5, [{1, 1.5}, {3, 2}]}])).
+                 rows("select $1::sparsevec::text", [{sparse_vector, 5, i4([0, 2]), f4([1.5, 2])}])).
 
-%% the encode sorts the elements by index, as pgvector wants them
+%% pgvector wants the indices in increasing order, and the encode sends
+%% them as they are: the server refuses the wrong order
 sparsevec_unsorted_encode(_Config) ->
-    ?assertEqual([{<<"{2:1,4:-1}/4">>}],
-                 rows("select $1::sparsevec::text", [{sparse_vector, 4, [{4, -1.0}, {2, 1.0}]}])).
+    ?assertMatch({error, {pgsql_error, #{code := <<"22000">>}}},
+                 dream_postgres_driver:query("select $1::sparsevec",
+                                             [{sparse_vector, 4, i4([3, 1]), f4([-1.0, 1.0])}])).
 
 vector_array(_Config) ->
-    Value = [[1.0, 2.0], null, [3.0, 4.0]],
+    Value = [f4([1.0, 2.0]), null, f4([3.0, 4.0])],
     ?assertEqual([{Value}], rows("select array['[1,2]'::vector, null, '[3,4]'::vector]")),
     ?assertEqual([{<<"{\"[1,2]\",NULL,\"[3,4]\"}">>}], rows("select $1::vector[]::text", [Value])).
 
 vector_bad_terms(_Config) ->
     [?assertMatch({error, #{error := badarg_encoding, value := Term}},
                   dream_postgres_driver:query(["select $1::", Type], [Term]))
-     || {Type, Term} <- [{"vector", [1.0, x]},
-                         {"vector", <<"[1,2]">>},
-                         {"vector", [1.0e39]},
-                         {"halfvec", [70000.0]},
-                         {"sparsevec", [1.0]},
-                         {"sparsevec", {sparse_vector, 3, [{0, 1.0}]}},
-                         {"sparsevec", {sparse_vector, 3, [x]}}]],
+     || {Type, Term} <- [{"vector", [1.0, 2.0]},
+                         {"vector", <<1, 2, 3>>},
+                         {"vector", binary:copy(<<0:32>>, 16#8000)},
+                         {"halfvec", <<1>>},
+                         {"halfvec", [1.0]},
+                         {"sparsevec", f4([1.0])},
+                         {"sparsevec", {sparse_vector, 3, i4([0, 1]), f4([1.0])}},
+                         {"sparsevec", {sparse_vector, 3, <<0, 0, 0>>, <<0, 0, 0>>}},
+                         {"sparsevec", {sparse_vector, -1, <<>>, <<>>}}]],
     %% a vector that pgvector refuses gets the error of pgvector
     ?assertMatch({error, {pgsql_error, #{code := <<"22000">>}}},
-                 dream_postgres_driver:query("select $1::vector", [[]])),
+                 dream_postgres_driver:query("select $1::vector", [<<>>])),
+    ?assertMatch({error, {pgsql_error, #{code := <<"22000">>}}},
+                 dream_postgres_driver:query("select $1::vector", [<<16#7FC00000:32>>])),
     ?assertEqual([{1}], rows("select 1")).
 
 vector_domain(_Config) ->
-    ?assertEqual([{[1.0, 2.0, 3.0]}], rows("select '[1,2,3]'::support_embedding")),
-    ?assertEqual([{<<"[1,2,3]">>}], rows("select $1::support_embedding::text", [[1, 2, 3]])).
+    ?assertEqual([{f4([1.0, 2.0, 3.0])}], rows("select '[1,2,3]'::support_embedding")),
+    ?assertEqual([{<<"[1,2,3]">>}], rows("select $1::support_embedding::text", [f4([1, 2, 3])])).
 
 %% ltree, fixed values
 
@@ -519,17 +528,19 @@ non_finite(Query, Type, Column) ->
 random_vector(Config) ->
     seed(Config, {1, 2, 3}),
     Values = [random_float_list(random_dimensions(), fun random_float4/0) || _ <- seq()],
-    round_trips(Config, "vector", [vector_literal(V) || V <- Values], Values).
+    round_trips(Config, "vector", [vector_literal(V) || V <- Values], [f4(V) || V <- Values]).
 
 random_halfvec(Config) ->
     seed(Config, {4, 5, 6}),
     Values = [random_float_list(random_dimensions(), fun random_float2/0) || _ <- seq()],
-    round_trips(Config, "halfvec", [vector_literal(V) || V <- Values], Values).
+    round_trips(Config, "halfvec", [vector_literal(V) || V <- Values], [f2(V) || V <- Values]).
 
 random_sparsevec(Config) ->
     seed(Config, {7, 8, 9}),
     Values = [sparsevec_value() || _ <- seq()],
-    round_trips(Config, "sparsevec", [sparsevec_literal(V) || V <- Values], Values).
+    round_trips(Config, "sparsevec", [sparsevec_literal(V) || V <- Values],
+                [{sparse_vector, D, i4([I - 1 || {I, _} <- E]), f4([F || {_, F} <- E])}
+                 || {sparse_vector, D, E} <- Values]).
 
 random_ltree(Config) ->
     seed(Config, {10, 11, 12}),
