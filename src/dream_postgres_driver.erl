@@ -205,8 +205,6 @@ query(Query, Params, Options) ->
                     of
                         {error, {socket_error, closed}} ->
                             maybe_timeout_error(Holder);
-                        {error, {socket_error, einval}} ->
-                            maybe_timeout_error(Holder);
                         Result ->
                             Result
                     after
@@ -333,7 +331,12 @@ checkout(Pool, Options) ->
 %% @doc Return a checked out connection to its pool
 -spec checkin(dream_postgres_driver_pool:ref(), dream_postgres_driver_pool:conn()) -> ok.
 checkin(Ref, Conn) ->
-    dream_postgres_driver_pool:checkin(Ref, Conn, []).
+    %% a connection whose socket closed goes out of the pool, and its
+    %% process connects again
+    case dream_postgres_driver_handler:socket_closed(Conn) of
+        true -> dream_postgres_driver_pool:disconnect(Ref, closed, Conn, []);
+        false -> dream_postgres_driver_pool:checkin(Ref, Conn, [])
+    end.
 
 %% @doc Returns the `extra' value of the pool that the connection is from,
 %% or `undefined' if the pool config has no `extra'.

@@ -16,7 +16,8 @@
 
 all() ->
     [wrong_password, missing_database, server_down, unknown_host, tls_refused,
-     pool_busy, connection_lost_during_query, server_ends_session,
+     pool_busy, connection_lost_during_query, idle_connection_ended_by_server,
+     server_ends_session,
      parameter_encode_failed, protocol_error_reply, socket_closed_during_query].
 
 init_per_suite(Config) ->
@@ -80,26 +81,47 @@ pool_busy(_Config) ->
 
 %% errors during a query
 
-%% the server ends the backend of a connection that is checked out: the
-%% next query on that connection gets a socket error. The reason is closed
-%% when the query reads the closed socket first, and einval when the
-%% connection process got tcp_closed first and closed the port.
+%% the server ends the session of a connection that a caller has checked
+%% out: the next query on that connection gets {socket_error, closed}, and
+%% after the checkin the pool does not give that connection out again
 connection_lost_during_query(Config) ->
     [begin
-         Pool = start_pool(#{port => Port, pool_size => 2}),
+         Pool = start_pool(#{port => Port}),
+         Other = start_pool(#{port => Port}),
          try
              {ok, Ref, Conn} = dream_postgres_driver:checkout(Pool),
-             try
-                 #{rows := [{Pid}]} = dream_postgres_driver:query("select pg_backend_pid()", [], #{}, Conn),
-                 #{rows := [{true}]} = dream_postgres_driver:query("select pg_terminate_backend($1)", [Pid],
-                                                                   #{pool => Pool}),
-                 ?assertMatch({error, {socket_error, Reason}} when Reason =:= closed; Reason =:= einval,
-                              dream_postgres_driver:query("select 1", [], #{}, Conn))
-             after
-                 dream_postgres_driver:checkin(Ref, Conn)
-             end
+             #{rows := [{Pid}]} = dream_postgres_driver:query("select pg_backend_pid()", [], #{}, Conn),
+             [{true}] = rows(Other, ["select pg_terminate_backend(", integer_to_list(Pid), ")"]),
+             ?assertEqual({error, {socket_error, closed}},
+                          dream_postgres_driver:query("select 1", [], #{}, Conn)),
+             dream_postgres_driver:checkin(Ref, Conn),
+             [{NewPid}] = rows(Pool, "select pg_backend_pid()"),
+             ?assertNotEqual(Pid, NewPid)
          after
-             stop_pool(Pool)
+             stop_pool(Pool),
+             stop_pool(Other)
+         end
+     end || Port <- ?config(ports, Config)].
+
+%% the server ends the session of a connection that is idle in the pool:
+%% the pool removes it, its process connects again, and the next query
+%% runs on the new session
+idle_connection_ended_by_server(Config) ->
+    [begin
+         Name = "errors_idle_" ++ integer_to_list(erlang:unique_integer([positive])),
+         Pool = start_pool(#{port => Port, application_name => Name}),
+         Other = start_pool(#{port => Port}),
+         try
+             [{Pid}] = rows(Pool, "select pg_backend_pid()"),
+             [{true}] = rows(Other, ["select pg_terminate_backend(", integer_to_list(Pid), ")"]),
+             %% the new session exists only after the pool removed the old
+             %% connection and its process connected again
+             wait_for_new_session(Other, Name, Pid),
+             [{NewPid}] = rows(Pool, "select pg_backend_pid()"),
+             ?assertNotEqual(Pid, NewPid)
+         after
+             stop_pool(Pool),
+             stop_pool(Other)
          end
      end || Port <- ?config(ports, Config)].
 
@@ -110,11 +132,32 @@ server_ends_session(Config) ->
          try
              ?assertEqual({error, {socket_error, closed}},
                           dream_postgres_driver:query("select pg_terminate_backend(pg_backend_pid())", [],
-                                                      #{pool => Pool}))
+                                                      #{pool => Pool})),
+             ?assertEqual([{1}], rows(Pool, "select 1"))
          after
              stop_pool(Pool)
          end
      end || Port <- ?config(ports, Config)].
+
+wait_for_connect_error(Pool) ->
+    case dream_postgres_driver_pool:last_connect_error(Pool) of
+        undefined ->
+            timer:sleep(10),
+            wait_for_connect_error(Pool);
+        _ ->
+            ok
+    end.
+
+wait_for_new_session(Other, Name, OldPid) ->
+    Sql = ["select count(*) from pg_stat_activity where application_name = '", Name,
+           "' and pid <> ", integer_to_list(OldPid)],
+    case rows(Other, Sql) of
+        [{0}] ->
+            timer:sleep(10),
+            wait_for_new_session(Other, Name, OldPid);
+        [{1}] ->
+            ok
+    end.
 
 %% pg_raw cannot take the size of an integer: a raw exception of a type
 %% module is encode_failed with the type name
@@ -162,11 +205,14 @@ socket_closed_during_query(_Config) ->
 
 %% helpers
 
-%% the first query of a new pool, which cannot connect. A short queue
-%% target and interval make the pool give up on the checkout sooner.
+%% the first query of a new pool, which cannot connect, after its first
+%% connect failed (before that, the pool does not know the error yet). A
+%% short queue target and interval make the pool give up on the checkout
+%% sooner.
 query_on_new_pool(Settings) ->
     Pool = start_pool(maps:merge(#{queue_target => 10, queue_interval => 50}, Settings)),
     try
+        wait_for_connect_error(Pool),
         dream_postgres_driver:query("select 1", [], #{pool => Pool})
     after
         stop_pool(Pool)

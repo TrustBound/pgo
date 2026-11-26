@@ -9,6 +9,7 @@
          disconnect/4,
          stop/4,
          update/4,
+         last_connect_error/1,
          format_error/1]).
 
 -export([init/1,
@@ -40,6 +41,15 @@
 tid(Pool) ->
     gen_server:call(Pool, tid).
 -endif.
+
+%% @doc The error of the last connect of the pool that failed, while no
+%% connection of the pool is connected; `undefined' when a connection is
+%% connected or no connect failed yet. A checkout that gets no connection
+%% returns this error as {connect_failed, Reason}. A health check can call
+%% it.
+-spec last_connect_error(atom()) -> dream_postgres_driver:connect_error() | undefined.
+last_connect_error(Pool) ->
+    gen_server:call(Pool, last_connect_error).
 
 start_link(Pool, PoolConfig) ->
     case prepare_pool_config(PoolConfig) of
@@ -144,7 +154,13 @@ normalize_pool_config_value(_, V) ->
     V.
 
 handle_call(tid, _From, {_, Queue, _} = D) ->
-    {reply, Queue, D}.
+    {reply, Queue, D};
+handle_call(last_connect_error, _From, {_, _, Codel} = D) ->
+    Reply = case unavailable(none_available, Codel) of
+                {error, {connect_failed, Reason}} -> Reason;
+                {error, none_available} -> undefined
+            end,
+    {reply, Reply, D}.
 
 handle_info({db_connection, From, {checkout, Now, MaybeQueue}}, Busy={busy, Queue, _}) ->
     case MaybeQueue of
@@ -169,7 +185,16 @@ handle_info({connection_up, Pid}, {Status, Queue, Codel}) ->
     {noreply, {Status, Queue, connection_state(Pid, up, Codel)}};
 handle_info({connection_failed, Pid, Reason}, {Status, Queue, Codel}) ->
     {noreply, {Status, Queue, (connection_state(Pid, failed, Codel))#{connect_error := Reason}}};
+%% The socket of a connection closed, and its process connects again. When
+%% the old connection is idle in the queue, it leaves the queue. When a
+%% caller has it, the checkin of the caller disconnects it.
+handle_info({connection_closed, Holder}, {_, Queue, _} = Data) ->
+    [remove_idle(Queue, Key) || {Key} <- ets:match_object(Queue, {{'_', Holder}})],
+    {noreply, Data};
+%% A connection process stopped: its idle connection leaves the queue.
 handle_info({'DOWN', _, process, Pid, _}, {Status, Queue, Codel=#{connections := Connections}}) ->
+    [remove_idle(Queue, Key) || {Key={_, Holder}} <- ets:tab2list(Queue),
+                                holder_owner(Holder) =:= Pid],
     {noreply, {Status, Queue, Codel#{connections := maps:remove(Pid, Connections)}}};
 handle_info({'ETS-TRANSFER', Holder, _Pid, Queue}, {_, Queue, _} = Data) ->
     disconnect_holder(Holder, {error, client_disconnected}),
@@ -316,6 +341,15 @@ go(Delay, From, Time, Holder, Queue, Codel=#{delay := Min}) ->
             {noreply, {busy, Queue, Codel}};
         false ->
             dequeue(Time, Holder, Queue, Codel)
+    end.
+
+remove_idle(Queue, Key={_, Holder}) ->
+    ets:delete(Queue, Key),
+    ets:delete(Holder).
+
+holder_owner(Holder) ->
+    try ets:lookup_element(Holder, ?HOLDER_KEY, 2)
+    catch error:badarg -> undefined
     end.
 
 drop(Reply, From) ->

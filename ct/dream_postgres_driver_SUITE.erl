@@ -142,11 +142,15 @@ kill_socket(Config) ->
     %% check the conn back in before killing to test what happens if not checked out
     dream_postgres_driver:checkin(Ref, Conn),
 
-    %% socket is killed, a new socket is created and checked in to the pool
+    %% socket is killed: the pool removes the idle connection, and its
+    %% process connects again and checks the new one in
     erlang:exit(Socket, kill),
 
-    %% pool should go up to 2 until the next ping that catches the socket is dead
-    ?UNTIL((catch ets:info(Tid, size)) =:= 2),
+    %% the pool never holds the dead connection and the new one together
+    ?UNTIL(new_socket_queued(Tid, Socket)),
+    [NewSocket] = queued_sockets(Tid),
+    ?assertNotEqual(Socket, NewSocket),
+    ?assertMatch(#{rows := [{1}]}, dream_postgres_driver:query("select 1", [], #{pool => Name})),
 
     ok.
 
@@ -165,13 +169,36 @@ kill_pid(Config) ->
     %% check the conn back in before killing to test what happens if not checked out
     dream_postgres_driver:checkin(Ref, Conn),
 
-    %% socket is killed, a new socket is created and checked in to the pool
+    %% the process is killed: the pool removes its idle connection, and the
+    %% supervisor starts a new process, which checks a new one in
+    ?UNTIL(length(queued_sockets(Tid)) =:= 1),
+    [OldSocket] = queued_sockets(Tid),
     erlang:exit(Pid, kill),
 
-    %% pool should go up to 2 until the old holder is removed
-    ?UNTIL((catch ets:info(Tid, size)) =:= 2),
+    ?UNTIL(new_socket_queued(Tid, OldSocket)),
+    [NewSocket] = queued_sockets(Tid),
+    ?assertNotEqual(OldSocket, NewSocket),
+    ?assertMatch(#{rows := [{1}]}, dream_postgres_driver:query("select 1", [], #{pool => Name})),
 
     ok.
+
+%% true when the queue holds one idle connection, with a socket that is
+%% not Old
+new_socket_queued(Tid, Old) ->
+    case queued_sockets(Tid) of
+        [Socket] -> Socket =/= Old;
+        _ -> false
+    end.
+
+%% the sockets of the idle connections in the queue of a pool; [] while a
+%% connection is not back yet
+queued_sockets(Tid) ->
+    try
+        [Socket || {{_, Holder}} <- ets:tab2list(Tid),
+                   {_, _, _, _, #conn{socket=Socket}} <- ets:tab2list(Holder)]
+    catch
+        error:badarg -> []
+    end.
 
 checkout_kill(Config) ->
     Name = ?config(pool_name, Config),

@@ -17,3 +17,5 @@ opentelemetry_api = ">= 1.5.0 and < 2.0.0"
 
 [erlang]
 application_start_module = "dream_postgres_driver_app"
+# the driver calls ssl:connect/2 for a pool with ssl
+extra_applications = ["ssl"]

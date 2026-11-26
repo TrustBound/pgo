@@ -183,15 +183,31 @@ handle_event(info, {Tag, _, _Binary}, _Data) when Tag =:= tcp orelse Tag =:= ssl
     %% this can happen for instance if a message gets into the mailbox before the
     %% connection is closed and reopen
     keep_state_and_data;
-handle_event(info, {'EXIT', Socket, _Reason}, Data=#data{conn=#conn{socket=Socket}}) ->
-    %% socket died, go to disconnected state
-    close_and_reopen(Data);
+%% The socket closed, for example because the server ended the session.
+%% This process tells the pool, which removes the connection from its queue
+%% when it is idle there, and then connects again. The message goes before
+%% the checkin of the new connection, so the pool removes the old one
+%% first. A caller that has the old connection checked out gets
+%% {socket_error, closed}, and its checkin disconnects the old connection.
+%% So the pool never keeps a connection whose socket closed.
+handle_event(info, {'EXIT', Socket, _Reason}, #data{conn=#conn{socket=Socket}} = Data) ->
+    socket_closed(Data);
+handle_event(info, {tcp_closed, Socket}, #data{conn=#conn{socket=Socket}} = Data) ->
+    socket_closed(Data);
+handle_event(info, {ssl_closed, Socket}, #data{conn=#conn{socket=Socket}} = Data) ->
+    socket_closed(Data);
+handle_event(info, {tcp_closed, _}, _Data) ->
+    keep_state_and_data;
 %% ignore `EXIT' for a different Socket -- means it is an old message
 handle_event(info, {'EXIT', _, _Reason}, _Data) ->
     keep_state_and_data;
-%% nothing to do for `ssl_closed' -- it should be handled by the `EXIT' handling
+%% the closed socket of an earlier connection
 handle_event(info, {ssl_closed, _}, _Data) ->
     keep_state_and_data.
+
+socket_closed(Data=#data{pool=Pool, holder=Holder}) ->
+    Pool ! {connection_closed, Holder},
+    close_and_reopen(Data).
 
 format_status(Status) ->
     maps:map(fun(data, Data=#data{pool_config=PoolConfig}) ->

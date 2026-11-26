@@ -1,7 +1,8 @@
 %% Mostly from the pgsql_connection module in https://github.com/semiocast/pgsql
 -module(dream_postgres_driver_handler).
 
--export([open/2,
+-export([socket_closed/1,
+         open/2,
          extended_query/3,
          extended_query/4,
          extended_query/5,
@@ -765,11 +766,11 @@ receive_message(SocketModule, Socket, Pool, DecodeOpts) ->
                                   {ok, Rest} ->
                                       dream_postgres_driver_protocol:decode_message(Code, Rest, Pool, DecodeOpts);
                                   {error, RecvPacketReason} ->
-                                      {error, {socket_error, RecvPacketReason}}
+                                      socket_error(SocketModule, Socket, RecvPacketReason)
                               end
                       end;
                   {error, RecvHeaderReason} ->
-                      {error, {socket_error, RecvHeaderReason}}
+                      socket_error(SocketModule, Socket, RecvHeaderReason)
               end,
     case Result0 of
         {ok, #notification_response{} = _Notification} ->
@@ -789,7 +790,30 @@ receive_message(SocketModule, Socket, Pool, DecodeOpts) ->
 send(SocketModule, Socket, Data) ->
     case SocketModule:send(Socket, Data) of
         ok -> ok;
-        {error, Reason} -> {error, {socket_error, Reason}}
+        {error, Reason} -> socket_error(SocketModule, Socket, Reason)
+    end.
+
+%% The error of a send or a receive. A socket that is gone (closed by the
+%% server, reset, or closed already, which gen_tcp gives as einval) is
+%% {socket_error, closed}, and the socket is closed, so the checkin of the
+%% connection sees it (socket_closed/1). Another reason, such as timeout,
+%% stays as it is.
+socket_error(SocketModule, Socket, Reason) when Reason =:= closed; Reason =:= einval;
+                                                 Reason =:= enotconn; Reason =:= epipe;
+                                                 Reason =:= econnreset ->
+    _ = SocketModule:close(Socket),
+    {error, {socket_error, closed}};
+socket_error(_SocketModule, _Socket, Reason) ->
+    {error, {socket_error, Reason}}.
+
+%% @doc True when the socket of the connection is closed.
+-spec socket_closed(#conn{}) -> boolean().
+socket_closed(#conn{socket_module=gen_tcp, socket=Socket}) ->
+    erlang:port_info(Socket) =:= undefined;
+socket_closed(#conn{socket_module=ssl, socket=Socket}) ->
+    case ssl:connection_information(Socket, [protocol]) of
+        {ok, _} -> false;
+        {error, _} -> true
     end.
 
 %%--------------------------------------------------------------------
