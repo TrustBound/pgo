@@ -90,12 +90,15 @@ disconnected(EventType, _, Data=#data{broker=Broker,
                                                                     ; EventType =:= state_timeout ->
     try dream_postgres_driver_handler:open(Broker, PoolConfig) of
         {ok, Conn} ->
+            Pool ! {connection_up, self()},
             Holder = dream_postgres_driver_pool:update(Pool, QueueTid, ?MODULE, Conn),
             {_, B1} = backoff:succeed(B),
             {next_state, enqueued, Data#data{conn=Conn,
                                              holder=Holder,
                                              backoff=B1}};
         {error, Error} ->
+            %% the pool gives this error to a checkout that gets no connection
+            Pool ! {connection_failed, self(), Error},
             ?LOG_DEBUG("full error connecting to database: ~p", [Error]),
             ?LOG_INFO(#{at => connecting,
                         reason => Error},
@@ -107,6 +110,7 @@ disconnected(EventType, _, Data=#data{broker=Broker,
              [{state_timeout, Backoff, connect}]}
     catch
         throw:Reason ->
+            Pool ! {connection_failed, self(), {protocol_error, {thrown, Reason}}},
             ?LOG_INFO(#{at => connecting,
                         reason => Reason},
                       #{report_cb => fun ?MODULE:report_cb/1}),

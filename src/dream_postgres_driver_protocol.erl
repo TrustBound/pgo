@@ -170,7 +170,7 @@ encode_bind_message(Conn, PortalName, StatementName, Parameters, ParametersDataT
     end,
     ParametersWithTypes = lists:zip(Parameters, lookup_type_infos(Conn, ParametersDataTypes, true)),
 
-    ParametersValues = [encode_parameter(Parameter, TypeInfo)
+    ParametersValues = [checked_encode_parameter(Parameter, TypeInfo)
                         || {Parameter, TypeInfo} <- ParametersWithTypes],
     ParametersFormatsBin = [ParametersCountBin | [parameter_format(Parameter, TypeInfo)
                                                   || {Parameter, TypeInfo} <- ParametersWithTypes]],
@@ -197,6 +197,22 @@ encode_parameter(Parameter, #type_info{typsend = <<"numeric_send">>}) when is_bi
     [<<(byte_size(Parameter)):32/integer>>, Parameter];
 encode_parameter(Parameter, TypeInfo) ->
     pg_types:encode(Parameter, TypeInfo).
+
+%% encode_parameter/2, with each error tagged: the tagged maps of the type
+%% modules (badarg_encoding, unknown_oid) stay, and any other exception of
+%% a type module is {encode_failed, TypeName, {Class, Reason}}.
+checked_encode_parameter(Parameter, TypeInfo) ->
+    try
+        encode_parameter(Parameter, TypeInfo)
+    catch
+        error:Error=#{error := Tag} when Tag =:= badarg_encoding; Tag =:= unknown_oid ->
+            error(Error);
+        Class:Reason ->
+            error({encode_failed, type_name(TypeInfo), {Class, Reason}})
+    end.
+
+type_name(#type_info{name=Name}) ->
+    Name.
 
 %% The format code of a parameter in the bind message: 0 for text, 1 for binary.
 -spec parameter_format(any(), #type_info{} | {unknown_oid, pg_types:oid()}) -> binary().

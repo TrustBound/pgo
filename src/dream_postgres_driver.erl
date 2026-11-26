@@ -5,6 +5,52 @@
 %%%
 %%% This module provides functions for interacting with a pool and
 %%  querying the database.
+%%%
+%%% == Errors ==
+%%%
+%%% `query/1,2,3', `query/4' and `transaction/1,2,3' return `{error, E}'
+%%% with one of these terms. There is no other error term.
+%%%
+%%% <ul>
+%%% <li>`{pgsql_error, Fields}': the server refused the query. `Fields'
+%%%   has `code' (the SQLSTATE), `message', `severity' and the other
+%%%   fields that the server sent.</li>
+%%% <li>`#{error := badarg_encoding, value := V, type_info := T}': a
+%%%   parameter does not have the form that the codec of its type takes.</li>
+%%% <li>`{encode_failed, TypeName, {Class, Reason}}': the codec of the type
+%%%   `TypeName' raised the exception `Class:Reason' for a parameter.</li>
+%%% <li>`#{error := badarg_decoding, reason := R, type := T, column := C}':
+%%%   the driver cannot decode a value of the result (`decoding_error()').</li>
+%%% <li>`#{error := unknown_oid, oid := Oid}': a parameter or a column of a
+%%%   type with no codec (`unknown_oid_error()').</li>
+%%% <li>`{dream_postgres_driver_protocol, {parameters, Expected, Given}}':
+%%%   the number of parameters is wrong.</li>
+%%% <li>`{socket_error, Reason}': a send or a receive on the socket of the
+%%%   connection failed during the query (`closed', `einval', `timeout' or
+%%%   another `inet:posix()' reason).</li>
+%%% <li>`{protocol_error, Detail}': the server sent something that is not
+%%%   the PostgreSQL protocol that the driver expects.</li>
+%%% <li>`query_timeout': the query ran past its deadline.</li>
+%%% <li>`none_available', `none_available_no_queuing': the pool has a
+%%%   connection, but no connection was free in time (or, with
+%%%   `{queue, false}', at once).</li>
+%%% <li>`{connect_failed, Reason}': the pool has no connection, because the
+%%%   last connect failed. `Reason' is the error of `connect_error()'.</li>
+%%% </ul>
+%%%
+%%% A connect error (`connect_error()') is one of:
+%%% `{dream_postgres_driver_error, Fields}' (the server refused the login,
+%%% for example `28P01' for a wrong password, `3D000' for a missing
+%%% database, `28000' for a role that pg_hba refuses),
+%%% `{socket_error, Reason}' (for example `econnrefused', `nxdomain',
+%%% `timeout', `closed'), `{tls_error, Reason}' (`ssl_refused' when the
+%%% server has no SSL, or the error of `ssl:connect/2'),
+%%% `{protocol_error, Detail}' and `{null_byte, password}'.
+%%%
+%%% Exceptions are not errors of the query: a call of a pool that does not
+%%% run, a query on another pool in a transaction, a rolled-back
+%%% transaction, a decode that a codec cannot do, and a timeout of the
+%%% type server raise.
 %%% @end
 %%% ---------------------------------------------------------------------------
 -module(dream_postgres_driver).
@@ -31,6 +77,7 @@
 -export_type([result/0,
               error/0,
               decoding_error/0,
+              connect_error/0,
               unknown_oid_error/0,
               pool/0,
               row/0,
@@ -41,10 +88,27 @@
 
 -type result() :: #{command := atom(),
                     num_rows := non_neg_integer() | table,
-                    rows := [row()]} | {error, error()} | {error, any()}.
+                    rows := [row()]} | {error, error()}.
 
--type error() :: {dream_postgres_driver_error, #{error_field() => binary()}} | pg_types:encoding_error()
-                 | decoding_error() | unknown_oid_error().
+-type error() :: {pgsql_error, #{error_field() => binary()}}
+                 | pg_types:encoding_error()
+                 | {encode_failed, binary(), {error | exit | throw, term()}}
+                 | decoding_error()
+                 | unknown_oid_error()
+                 | {dream_postgres_driver_protocol, {parameters, non_neg_integer(), non_neg_integer()}}
+                 | {socket_error, term()}
+                 | {protocol_error, term()}
+                 | query_timeout
+                 | none_available
+                 | none_available_no_queuing
+                 | {connect_failed, connect_error()}.
+
+%% The error of a connect: see the module doc.
+-type connect_error() :: {dream_postgres_driver_error, #{error_field() => binary()}}
+                       | {socket_error, term()}
+                       | {tls_error, term()}
+                       | {protocol_error, term()}
+                       | {null_byte, password}.
 
 %% A value of the result that the driver cannot decode, such as a NaN
 %% coordinate of a geometric type (reason non_finite_coordinate). Type is
@@ -139,9 +203,9 @@ query(Query, Params, Options) ->
                     try
                         query(Query, Params, Options, Conn)
                     of
-                        {error, closed} ->
+                        {error, {socket_error, closed}} ->
                             maybe_timeout_error(Holder);
-                        {error, einval} ->
+                        {error, {socket_error, einval}} ->
                             maybe_timeout_error(Holder);
                         Result ->
                             Result
@@ -285,7 +349,7 @@ break(Conn) ->
 maybe_timeout_error(Holder) ->
     case ets:info(Holder, size) of
         undefined -> {error, query_timeout};
-        _ -> {error, closed}
+        _ -> {error, {socket_error, closed}}
     end.
 
 format_error(Error=#{module := Module}) ->

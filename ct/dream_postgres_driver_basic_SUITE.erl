@@ -232,7 +232,7 @@ ssl_ca_file_replaces_default_ca_certificates(_Config) ->
 %% With no ssl_options, the driver checks the server certificate against
 %% the CA certificates of the system. The test CA is not one of them.
 ssl_default_rejects_unknown_ca(_Config) ->
-    ?assertMatch({error, {tls_alert, {unknown_ca, _}}},
+    ?assertMatch({error, {tls_error, {tls_alert, {unknown_ca, _}}}},
                  dream_postgres_driver_handler:open(default, ssl_config(#{host => "localhost"}, []))).
 
 %% The default host name check uses the host as the reference name. A
@@ -252,7 +252,8 @@ ssl_host_name_mismatch_fails(_Config) ->
     ok = ssl:close(SSLSocket),
     Expected = ssl_connect_ssl_server([{server_name_indication, "other.example.com"} | Check]),
     ?assertMatch({error, {tls_alert, _}}, Expected),
-    ?assertEqual(Expected,
+    {error, Alert} = Expected,
+    ?assertEqual({error, {tls_error, Alert}},
                  dream_postgres_driver_handler:open(default,
                                         ssl_config(#{host => "localhost"},
                                                    [{cacertfile, test_ca_file()},
@@ -289,7 +290,7 @@ ssl_verify_none_replaces_default(_Config) ->
 %% The server on port 5432 has no SSL and answers N to the SSL request
 ssl_refused_closes_socket(_Config) ->
     TcpPortsBefore = tcp_ports(),
-    ?assertEqual({error, ssl_refused},
+    ?assertEqual({error, {tls_error, ssl_refused}},
                  dream_postgres_driver_handler:open(default,
                                         ssl_config(#{host => "localhost", port => 5432},
                                                    [{verify, verify_none}]))),
@@ -327,7 +328,7 @@ refused_fields(Other) ->
 ssl_unexpected_response_closes_socket(_Config) ->
     TcpPortsBefore = tcp_ports(),
     {Port, Server} = fake_ssl_request_server(fun(Socket) -> gen_tcp:send(Socket, <<"X">>) end),
-    ?assertEqual({error, {unexpected_ssl_response, <<"X">>}},
+    ?assertEqual({error, {protocol_error, {unexpected_ssl_response, <<"X">>}}},
                  dream_postgres_driver_handler:open(default,
                                         ssl_config(#{host => "127.0.0.1", port => Port},
                                                    [{verify, verify_none}]))),
@@ -338,7 +339,7 @@ ssl_unexpected_response_closes_socket(_Config) ->
 ssl_response_closed_closes_socket(_Config) ->
     TcpPortsBefore = tcp_ports(),
     {Port, Server} = fake_ssl_request_server(fun(Socket) -> gen_tcp:shutdown(Socket, write) end),
-    ?assertEqual({error, closed},
+    ?assertEqual({error, {socket_error, closed}},
                  dream_postgres_driver_handler:open(default,
                                         ssl_config(#{host => "127.0.0.1", port => Port},
                                                    [{verify, verify_none}]))),

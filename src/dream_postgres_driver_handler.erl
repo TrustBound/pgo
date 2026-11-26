@@ -87,7 +87,7 @@ extended_query(Socket, Query, Parameters, DecodeOptions, _Timings) ->
 ping(Conn=#conn{socket=Socket,
                 socket_module=SocketModule}) ->
     _ = setopts(SocketModule, Socket, [{active, false}]),
-    SocketModule:send(Socket, dream_postgres_driver_protocol:encode_sync_message()),
+    send(SocketModule, Socket, dream_postgres_driver_protocol:encode_sync_message()),
     flush_until_ready_for_query(ok, Conn).
 
 close(undefined) ->
@@ -149,8 +149,8 @@ open(Pool, PoolConfig) ->
                 Result ->
                     Result
             end;
-        {error, _} = ConnectError ->
-            ConnectError
+        {error, ConnectReason} ->
+            {error, {socket_error, ConnectReason}}
     end.
 
 %%--------------------------------------------------------------------
@@ -168,7 +168,7 @@ setup(Conn, Options) ->
 
 setup_ssl(Conn=#conn{socket=Socket}, Options) ->
     SSLRequestMessage = dream_postgres_driver_protocol:encode_ssl_request_message(),
-    case gen_tcp:send(Socket, SSLRequestMessage) of
+    case send(gen_tcp, Socket, SSLRequestMessage) of
         ok ->
             case gen_tcp:recv(Socket, 1) of
                 {ok, <<$S>>} ->
@@ -184,19 +184,19 @@ setup_ssl(Conn=#conn{socket=Socket}, Options) ->
                                 Result ->
                                     Result
                             end;
-                        {error, _} = SSLConnectErr ->
+                        {error, SSLConnectReason} ->
                             gen_tcp:close(Socket),
-                            SSLConnectErr
+                            {error, {tls_error, SSLConnectReason}}
                     end;
                 {ok, <<$N>>} ->
                     % server is unwilling
-                    {error, ssl_refused};
+                    {error, {tls_error, ssl_refused}};
                 {ok, Other} ->
                     %% Not an answer to the SSL request. open/2 closes
                     %% the socket.
-                    {error, {unexpected_ssl_response, Other}};
-                {error, _} = ReceiveError ->
-                    ReceiveError
+                    {error, {protocol_error, {unexpected_ssl_response, Other}}};
+                {error, Reason} ->
+                    {error, {socket_error, Reason}}
             end;
         {error, _} = SendSSLRequestError ->
             SendSSLRequestError
@@ -330,7 +330,7 @@ send_startup(Conn=#conn{socket_module=SocketModule,
     %% Send startup packet connection packet.
     StartupMessage =
         dream_postgres_driver_protocol:encode_startup_message(startup_parameters(Options)),
-    case SocketModule:send(Socket, StartupMessage) of
+    case send(SocketModule, Socket, StartupMessage) of
         ok ->
             case receive_message(SocketModule, Socket, Pool, [no_reload_types]) of
                 {ok, #error_response{fields = Fields}} ->
@@ -338,7 +338,7 @@ send_startup(Conn=#conn{socket_module=SocketModule,
                 {ok, #authentication_ok{}} ->
                     setup_finish(Conn);
                 {ok, #authentication_kerberos_v5{}} ->
-                    {error, {unimplemented, authentication_kerberos_v5}};
+                    {error, {protocol_error, {unimplemented, authentication_kerberos_v5}}};
                 {ok, #authentication_cleartext_password{}} ->
                     setup_authenticate_cleartext_password(Conn, Options);
                 {ok, #authentication_md5_password{salt = Salt}} ->
@@ -346,15 +346,15 @@ send_startup(Conn=#conn{socket_module=SocketModule,
                 {ok, #authentication_sasl_password{methods=MethodsBinary}} ->
                     setup_authenticate_sasl_password(Conn, MethodsBinary, Options);
                 {ok, #authentication_scm_credential{}} ->
-                    {error, {unimplemented, authentication_scm}};
+                    {error, {protocol_error, {unimplemented, authentication_scm}}};
                 {ok, #authentication_gss{}} ->
-                    {error, {unimplemented, authentication_gss}};
+                    {error, {protocol_error, {unimplemented, authentication_gss}}};
                 {ok, #authentication_sspi{}} ->
-                    {error, {unimplemented, authentication_sspi}};
+                    {error, {protocol_error, {unimplemented, authentication_sspi}}};
                 {ok, #authentication_gss_continue{}} ->
-                    {error, {unimplemented, authentication_sspi}};
+                    {error, {protocol_error, {unimplemented, authentication_sspi}}};
                 {ok, Message} ->
-                    {error, {unexpected_message, Message}};
+                    {error, {protocol_error, {unexpected_message, Message}}};
                 {error, _} = ReceiveError -> ReceiveError
             end;
         {error, _} = SendError -> SendError
@@ -370,7 +370,7 @@ setup_authenticate_sasl_password(Conn, MethodsBinary, Options) ->
         true ->
             auth_scram(Conn, Options);
         false ->
-            {error, {unimplemented, authentication}}
+            {error, {protocol_error, {unimplemented, authentication}}}
     end.
 
 auth_scram(Conn, Options) ->
@@ -383,12 +383,12 @@ auth_scram(Conn, Options) ->
                         {ok, ServerProof} ->
                             setup_finish(Conn);
                         Other ->
-                            {error, {sasl_server_final, Other}}
+                            {error, {protocol_error, {sasl_server_final, Other}}}
                     end;
                 {{ok, #error_response{fields = Fields}}, _} ->
                     {error, {dream_postgres_driver_error, Fields}};
                 {{ok, UnexpectedMessage}, _} ->
-                    {error, {unexpected_message, UnexpectedMessage}};
+                    {error, {protocol_error, {unexpected_message, UnexpectedMessage}}};
                 {{error, _} = Error, _} ->
                     Error;
                 {error, _} = Error ->
@@ -397,7 +397,7 @@ auth_scram(Conn, Options) ->
         {ok, #error_response{fields = Fields}} ->
             {error, {dream_postgres_driver_error, Fields}};
         {ok, UnexpectedMessage} ->
-            {error, {unexpected_message, UnexpectedMessage}};
+            {error, {protocol_error, {unexpected_message, UnexpectedMessage}}};
         {error, _} = Error ->
             Error
     end.
@@ -410,7 +410,7 @@ scram_client_first(Nonce, #conn{socket_module=SocketModule,
     ClientFirst = dream_postgres_driver_scram:get_client_first(User, Nonce),
     ClientFirstSize = iolist_size(ClientFirst),
     SaslInitialResponse = [<<"SCRAM-SHA-256">>, 0, <<ClientFirstSize:32/integer>>, ClientFirst],
-    case SocketModule:send(Socket, dream_postgres_driver_protocol:encode_scram_response_message(SaslInitialResponse)) of
+    case send(SocketModule, Socket, dream_postgres_driver_protocol:encode_scram_response_message(SaslInitialResponse)) of
         ok ->
             receive_message(SocketModule, Socket, Pool, []);
         {error, _} = SendError ->
@@ -425,7 +425,7 @@ scram_client_final(Nonce, ServerFirst, #conn{socket_module=SocketModule,
     ServerFirstParts = dream_postgres_driver_scram:parse_server_first(ServerFirst, Nonce),
     Password = resolve_password(Options),
     {ClientFinalMessage, ServerProof} = dream_postgres_driver_scram:get_client_final(ServerFirstParts, Nonce, User, Password),
-    case SocketModule:send(Socket, dream_postgres_driver_protocol:encode_scram_response_message(ClientFinalMessage)) of
+    case send(SocketModule, Socket, dream_postgres_driver_protocol:encode_scram_response_message(ClientFinalMessage)) of
         ok ->
             {receive_message(SocketModule, Socket, Pool, []), ServerProof};
         {error, _} = SendError ->
@@ -447,7 +447,7 @@ setup_authenticate_password(Conn=#conn{socket_module=SocketModule,
                                        socket=Socket,
                                        pool=Pool}, Password) ->
     Message = dream_postgres_driver_protocol:encode_password_message(Password),
-    case SocketModule:send(Socket, Message) of
+    case send(SocketModule, Socket, Message) of
         ok ->
             case receive_message(SocketModule, Socket, Pool, []) of
                 {ok, #error_response{fields = Fields}} ->
@@ -455,7 +455,7 @@ setup_authenticate_password(Conn=#conn{socket_module=SocketModule,
                 {ok, #authentication_ok{}} ->
                     setup_finish(Conn);
                 {ok, UnexpectedMessage} ->
-                    {error, {unexpected_message, UnexpectedMessage}};
+                    {error, {protocol_error, {unexpected_message, UnexpectedMessage}}};
                 {error, _} = ReceiveError -> ReceiveError
             end;
         {error, _} = SendError -> SendError
@@ -479,7 +479,7 @@ setup_finish(Conn=#conn{owner=Pid,
         {ok, #error_response{fields = Fields}} ->
             {error, {dream_postgres_driver_error, Fields}};
         {ok, Message} ->
-            {error, {unexpected_message, Message}};
+            {error, {protocol_error, {unexpected_message, Message}}};
         {error, _} = ReceiveError ->
             ReceiveError
     end.
@@ -558,7 +558,7 @@ extended_query(Conn=#conn{socket=Socket,
               end,
     Result = case PacketT of
         {ok, SinglePacket, LoopState, LoopDecodeOptions} ->
-            case SocketModule:send(Socket, SinglePacket) of
+            case send(SocketModule, Socket, SinglePacket) of
                 ok ->
                     try
                         receive_loop(LoopState,
@@ -606,8 +606,10 @@ encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes) ->
         SinglePacket = [BindMessage, DescribeMessage, ExecuteMessage, SyncOrFlushMessage],
         {ok, SinglePacket}
     catch
-        Class:Exception ->
-            {Class, Exception}
+        %% encode_bind_message raises only tagged errors: badarg_encoding,
+        %% unknown_oid, encode_failed and the parameter count
+        error:Exception ->
+            {error, Exception}
     end.
 
 %% The decode options for the rest of a query after its bind. When a
@@ -661,7 +663,7 @@ receive_loop0(#parameter_description{data_types=ParameterDataTypes},
     PacketT = encode_bind_describe_execute(Conn, Parameters, ParameterDataTypes),
     case PacketT of
         {ok, SinglePacket} ->
-            case SocketModule:send(Socket, SinglePacket) of
+            case send(SocketModule, Socket, SinglePacket) of
                 ok ->
                     receive_loop(pre_bind_row_description, DecodeFun, Acc0,
                                  after_bind_options(Pool, ParameterDataTypes, DecodeOptions), Conn);
@@ -669,7 +671,7 @@ receive_loop0(#parameter_description{data_types=ParameterDataTypes},
                     SendError
             end;
         {_, _} = Error ->
-            case SocketModule:send(Socket, dream_postgres_driver_protocol:encode_sync_message()) of
+            case send(SocketModule, Socket, dream_postgres_driver_protocol:encode_sync_message()) of
                 ok -> flush_until_ready_for_query(Error, Conn);
                 {error, _} = SendSyncPacketError -> SendSyncPacketError
             end
@@ -715,7 +717,7 @@ receive_loop0(#error_response{fields = Fields}, LoopState, _Fun, _Acc0, _DecodeO
                end,
     case NeedSync of
         true ->
-            case SocketModule:send(Socket, dream_postgres_driver_protocol:encode_sync_message()) of
+            case send(SocketModule, Socket, dream_postgres_driver_protocol:encode_sync_message()) of
                 ok -> flush_until_ready_for_query(Error, Conn);
                 {error, _} = SendSyncPacketError -> SendSyncPacketError
             end;
@@ -723,11 +725,11 @@ receive_loop0(#error_response{fields = Fields}, LoopState, _Fun, _Acc0, _DecodeO
             flush_until_ready_for_query(Error, Conn)
     end;
 receive_loop0(#ready_for_query{} = Message, _LoopState, _Fun, _Acc0, _DecodeOptions, _Conn) ->
-    {error, {unexpected_message, Message}};
+    {error, {protocol_error, {unexpected_message, Message}}};
 receive_loop0(Message, _LoopState, _Fun, _Acc0, _DecodeOptions, Conn=#conn{socket=Socket,
                                                                            socket_module=SocketModule}) ->
-    SocketModule:send(Socket, dream_postgres_driver_protocol:encode_sync_message()),
-    Error = {error, {unexpected_message, Message}},
+    send(SocketModule, Socket, dream_postgres_driver_protocol:encode_sync_message()),
+    Error = {error, {protocol_error, {unexpected_message, Message}}},
     flush_until_ready_for_query(Error, Conn).
 
 flush_until_ready_for_query(Result, Conn=#conn{owner=Pid,
@@ -762,20 +764,32 @@ receive_message(SocketModule, Socket, Pool, DecodeOpts) ->
                               case SocketModule:recv(Socket, Payload) of
                                   {ok, Rest} ->
                                       dream_postgres_driver_protocol:decode_message(Code, Rest, Pool, DecodeOpts);
-                                  {error, _} = ErrorRecvPacket ->
-                                      ErrorRecvPacket
+                                  {error, RecvPacketReason} ->
+                                      {error, {socket_error, RecvPacketReason}}
                               end
                       end;
-                  {error, _} = ErrorRecvPacketHeader ->
-                      ErrorRecvPacketHeader
+                  {error, RecvHeaderReason} ->
+                      {error, {socket_error, RecvHeaderReason}}
               end,
     case Result0 of
         {ok, #notification_response{} = _Notification} ->
             receive_message(SocketModule, Socket, Pool, DecodeOpts);
         {ok, #notice_response{} = _Notice} ->
             receive_message(SocketModule, Socket, Pool, DecodeOpts);
-        _ ->
-            Result0
+        {ok, _} ->
+            Result0;
+        {error, {socket_error, _}} ->
+            Result0;
+        %% decode_message gives an error for a message that it cannot read
+        {error, Detail} ->
+            {error, {protocol_error, Detail}}
+    end.
+
+%% A send of a message. A socket error is {socket_error, Reason}.
+send(SocketModule, Socket, Data) ->
+    case SocketModule:send(Socket, Data) of
+        ok -> ok;
+        {error, Reason} -> {error, {socket_error, Reason}}
     end.
 
 %%--------------------------------------------------------------------
@@ -830,7 +844,7 @@ decode_object(Object) ->
 
 simple_query(Conn=#conn{socket_module=SocketModule,
                         socket=Socket}, Query) ->
-    case SocketModule:send(Socket, dream_postgres_driver_protocol:encode_query_message(Query)) of
+    case send(SocketModule, Socket, dream_postgres_driver_protocol:encode_query_message(Query)) of
         ok ->
             simple_query_loop(Conn, []);
         {error, _}=Error ->

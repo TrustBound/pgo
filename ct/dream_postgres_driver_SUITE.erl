@@ -114,7 +114,7 @@ recheckout(Config) ->
 
     erlang:exit(Socket, kill),
     dream_postgres_driver:with_conn(Conn, fun() ->
-                                ?assertEqual({error, closed}, dream_postgres_driver:query("select 1", []))
+                                ?assertEqual({error, {socket_error, closed}}, dream_postgres_driver:query("select 1", []))
                         end),
 
     %% wait for a new connection to be back in the pool
@@ -191,7 +191,7 @@ checkout_kill(Config) ->
     %% socket is killed, a new socket is created and checked in to the pool
     erlang:exit(Socket, kill),
     dream_postgres_driver:with_conn(Conn, fun() ->
-                                ?assertEqual({error, closed}, dream_postgres_driver:query("select 1", []))
+                                ?assertEqual({error, {socket_error, closed}}, dream_postgres_driver:query("select 1", []))
                         end),
     ?assertMatch([_], ets:tab2list(Holder)),
 
@@ -200,7 +200,7 @@ checkout_kill(Config) ->
 
     %% old conn is still closed
     dream_postgres_driver:with_conn(Conn, fun() ->
-                                ?assertEqual({error, closed}, dream_postgres_driver:query("select 1", []))
+                                ?assertEqual({error, {socket_error, closed}}, dream_postgres_driver:query("select 1", []))
                         end),
 
     %% second checked out conn works

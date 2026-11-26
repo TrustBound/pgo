@@ -125,7 +125,8 @@ init({Pool, PoolConfig}) ->
     IdleInterval = maps:get(idle_interval, PoolConfig, ?IDLE_INTERVAL),
     Now = erlang:monotonic_time(?TIME_UNIT),
     Codel = #{target => Target, interval => Interval, delay => 0, slow => false,
-              next => Now, poll => undefined, idle_interval => IdleInterval, idle => undefined},
+              next => Now, poll => undefined, idle_interval => IdleInterval, idle => undefined,
+              connections => #{}, connect_error => undefined},
     Codel1 = start_idle(Now, Now, start_poll(Now, Now, Codel)),
     {ok, {busy, QueueTid, Codel1}}.
 
@@ -151,8 +152,8 @@ handle_info({db_connection, From, {checkout, Now, MaybeQueue}}, Busy={busy, Queu
         ets:insert(Queue, {{Now, erlang:unique_integer(), From}}),
         {noreply, Busy};
       false ->
-        Message = "connection not available and queuing is disabled",
-        gen_server:reply(From, {error, Message}),
+        {_, _, Codel} = Busy,
+        gen_server:reply(From, unavailable(none_available_no_queuing, Codel)),
         {noreply, Busy}
   end;
 handle_info(Checkout={db_connection, From, {checkout, _Now, _MaybeQueue}}, Ready) ->
@@ -164,6 +165,12 @@ handle_info(Checkout={db_connection, From, {checkout, _Now, _MaybeQueue}}, Ready
         '$end_of_table' ->
             handle_info(Checkout, erlang:setelement(1, Ready, busy))
     end;
+handle_info({connection_up, Pid}, {Status, Queue, Codel}) ->
+    {noreply, {Status, Queue, connection_state(Pid, up, Codel)}};
+handle_info({connection_failed, Pid, Reason}, {Status, Queue, Codel}) ->
+    {noreply, {Status, Queue, (connection_state(Pid, failed, Codel))#{connect_error := Reason}}};
+handle_info({'DOWN', _, process, Pid, _}, {Status, Queue, Codel=#{connections := Connections}}) ->
+    {noreply, {Status, Queue, Codel#{connections := maps:remove(Pid, Connections)}}};
 handle_info({'ETS-TRANSFER', Holder, _Pid, Queue}, {_, Queue, _} = Data) ->
     disconnect_holder(Holder, {error, client_disconnected}),
     {noreply, Data};
@@ -222,7 +229,7 @@ timeout(Delay, Time, Queue, Codel) ->
         #{delay := MinDelay, next := Next, target := Target, interval := Interval}
           when Time >= Next andalso MinDelay > Target ->
             Codel1 = Codel#{slow := true, delay := Delay, next := Time + Interval},
-            drop_slow(Time, Target * 2, Queue),
+            drop_slow(Time, Target * 2, Queue, unavailable(none_available, Codel)),
             {noreply, {busy, Queue, Codel1}};
         #{next := Next, interval := Interval} when Time >= Next ->
             Codel1 = Codel#{slow := false, delay := Delay, next := Time + Interval},
@@ -231,12 +238,12 @@ timeout(Delay, Time, Queue, Codel) ->
             {noreply, {busy, Queue, Codel}}
     end.
 
-drop_slow(Time, Timeout, Queue) ->
+drop_slow(Time, Timeout, Queue, Reply) ->
     MinSent = Time - Timeout,
     Match = {{'$1', '_', '$2'}},
     Guards = [{'<', '$1', MinSent}],
     SelectSlow = [{Match, Guards, [{{'$1', '$2'}}]}],
-    [drop(Time - Sent, From) || {Sent, From} <- ets:select(Queue, SelectSlow)],
+    [drop(Reply, From) || {_Sent, From} <- ets:select(Queue, SelectSlow)],
     ets:select_delete(Queue, [{Match, Guards, [true]}]).
 
 ping(Holder, Queue, Codel) ->
@@ -291,7 +298,7 @@ dequeue_slow(Time, Timeout, Holder, Queue, Codel) ->
     case ets:first(Queue) of
         {Sent, _, From} = Key when Time - Sent > Timeout ->
             ets:delete(Queue, Key),
-            drop(Time - Sent, From),
+            drop(unavailable(none_available, Codel), From),
             dequeue_slow(Time, Timeout, Holder, Queue, Codel);
         {Sent, _, From} = Key ->
             ets:delete(Queue, Key),
@@ -311,8 +318,32 @@ go(Delay, From, Time, Holder, Queue, Codel=#{delay := Min}) ->
             dequeue(Time, Holder, Queue, Codel)
     end.
 
-drop(_Delay, From) ->
-    gen_server:reply(From, {error, none_available}).
+drop(Reply, From) ->
+    gen_server:reply(From, Reply).
+
+%% The error for a checkout that gets no connection. When no connection of
+%% the pool is connected and the last connect attempt failed, the caller
+%% gets {connect_failed, Reason} with the error of that attempt: a wrong
+%% password, a missing database, a refused or unreachable server, a TLS
+%% failure. When a connection is connected, all are busy, and the caller
+%% gets Busy (none_available or none_available_no_queuing).
+unavailable(Busy, #{connections := Connections, connect_error := ConnectError}) ->
+    case lists:member(up, maps:values(Connections)) of
+        false when ConnectError =/= undefined ->
+            {error, {connect_failed, ConnectError}};
+        _ ->
+            {error, Busy}
+    end.
+
+%% The state of each connection process, from its messages: up after a
+%% connect worked, failed after a connect failed. The pool monitors each
+%% one and forgets it when it stops.
+connection_state(Pid, State, Codel=#{connections := Connections}) ->
+    case maps:is_key(Pid, Connections) of
+        true -> ok;
+        false -> erlang:monitor(process, Pid)
+    end,
+    Codel#{connections := Connections#{Pid => State}}.
 
 abs_timeout(Now, Opts) ->
     case proplists:get_value(timeout, Opts, ?TIMEOUT) of
@@ -387,8 +418,7 @@ checkout_info(Holder, PoolRef) ->
     catch
       _:_ ->
         %% Deadline could hit and by handled pool before using connection
-        Msg = "connection not available because deadline reached while in queue",
-        {error, Msg}
+        {error, none_available}
     end.
 
 checkout_holder(Holder, {Pid, MRef}, Ref) ->
