@@ -194,6 +194,11 @@ handle_event(info, {'EXIT', Socket, _Reason}, #data{conn=#conn{socket=Socket}} =
     socket_closed(Data);
 handle_event(info, {tcp_closed, Socket}, #data{conn=#conn{socket=Socket}} = Data) ->
     socket_closed(Data);
+%% with show_econnreset, a reset comes as tcp_error before tcp_closed
+handle_event(info, {tcp_error, Socket, _Reason}, #data{conn=#conn{socket=Socket}} = Data) ->
+    socket_closed(Data);
+handle_event(info, {tcp_error, _, _}, _Data) ->
+    keep_state_and_data;
 handle_event(info, {ssl_closed, Socket}, #data{conn=#conn{socket=Socket}} = Data) ->
     socket_closed(Data);
 handle_event(info, {tcp_closed, _}, _Data) ->

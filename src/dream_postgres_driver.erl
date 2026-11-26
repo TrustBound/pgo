@@ -26,8 +26,13 @@
 %%% <li>`{dream_postgres_driver_protocol, {parameters, Expected, Given}}':
 %%%   the number of parameters is wrong.</li>
 %%% <li>`{socket_error, Reason}': a send or a receive on the socket of the
-%%%   connection failed during the query (`closed', `einval', `timeout' or
-%%%   another `inet:posix()' reason).</li>
+%%%   connection failed during the query. `closed': the server ended the
+%%%   session (also for `einval' and `enotconn' of the closed socket).
+%%%   `econnreset': the peer reset the connection, or a write came after
+%%%   the reset. `epipe': a write after the connection closed, when the OS
+%%%   gives it (OTP gives `econnreset' or `closed' for it on Linux and
+%%%   macOS). Any other reason is the `inet:posix()' reason of the OS. On
+%%%   an ssl connection, OTP's ssl gives `closed' also for a reset.</li>
 %%% <li>`{protocol_error, Detail}': the server sent something that is not
 %%%   the PostgreSQL protocol that the driver expects.</li>
 %%% <li>`query_timeout': the query ran past its deadline.</li>

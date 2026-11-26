@@ -118,7 +118,10 @@ open(Pool, PoolConfig) ->
     QueueDefault = maps:get(queue, PoolConfig, true),
     DefaultDecodeOpts = maps:get(decode_opts, PoolConfig, []),
     Extra = maps:get(extra, PoolConfig, undefined),
-    case gen_tcp:connect(ConnectHost, ConnectPort, SockOpts ++ [binary, {packet, raw}, {active, false}]) of
+    %% show_econnreset: a reset of the connection by the peer is econnreset,
+    %% not closed, so a caller can tell a reset from an ended session
+    case gen_tcp:connect(ConnectHost, ConnectPort,
+                         SockOpts ++ [binary, {packet, raw}, {active, false}, {show_econnreset, true}]) of
         {ok, Socket} ->
             Conn = #conn{pool=Pool,
                          owner=self(),
@@ -793,16 +796,23 @@ send(SocketModule, Socket, Data) ->
         {error, Reason} -> socket_error(SocketModule, Socket, Reason)
     end.
 
-%% The error of a send or a receive. A socket that is gone (closed by the
-%% server, reset, or closed already, which gen_tcp gives as einval) is
-%% {socket_error, closed}, and the socket is closed, so the checkin of the
-%% connection sees it (socket_closed/1). Another reason, such as timeout,
-%% stays as it is.
+%% The error of a send or a receive, with the reason of the OS:
+%% - closed: the server ended the session. einval and enotconn come from
+%%   our own socket after it closed, so they are closed too.
+%% - econnreset: the peer reset the connection (the socket has
+%%   show_econnreset). OTP also gives econnreset for a write after the
+%%   peer reset the connection.
+%% - epipe: a write after the connection closed, if the OS gives it. OTP
+%%   gives econnreset or closed for it on Linux and macOS.
+%% Each of these closes the socket, so the checkin of the connection sees
+%% it (socket_closed/1). Another reason, such as timeout, stays as it is.
 socket_error(SocketModule, Socket, Reason) when Reason =:= closed; Reason =:= einval;
-                                                 Reason =:= enotconn; Reason =:= epipe;
-                                                 Reason =:= econnreset ->
+                                                 Reason =:= enotconn ->
     _ = SocketModule:close(Socket),
     {error, {socket_error, closed}};
+socket_error(SocketModule, Socket, Reason) when Reason =:= econnreset; Reason =:= epipe ->
+    _ = SocketModule:close(Socket),
+    {error, {socket_error, Reason}};
 socket_error(_SocketModule, _Socket, Reason) ->
     {error, {socket_error, Reason}}.
 

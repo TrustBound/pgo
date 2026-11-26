@@ -17,7 +17,7 @@
 all() ->
     [wrong_password, missing_database, server_down, unknown_host, tls_refused,
      pool_busy, connection_lost_during_query, idle_connection_ended_by_server,
-     server_ends_session,
+     server_ends_session, connection_reset_during_query,
      parameter_encode_failed, protocol_error_reply, socket_closed_during_query].
 
 init_per_suite(Config) ->
@@ -138,6 +138,74 @@ server_ends_session(Config) ->
              stop_pool(Pool)
          end
      end || Port <- ?config(ports, Config)].
+
+%% A TCP proxy between the pool and the server resets the connection of the
+%% pool (SO_LINGER 0, so the close sends RST) when it sees the query text
+%% pg_sleep, before the server gets it. The driver waits for the answer and
+%% gets econnreset. The pool then does not give out that connection.
+connection_reset_during_query(Config) ->
+    [begin
+         {ProxyPort, Proxy} = reset_proxy(Port, <<"pg_sleep">>),
+         Pool = start_pool(#{port => ProxyPort}),
+         try
+             ?assertEqual({error, {socket_error, econnreset}},
+                          dream_postgres_driver:query("select pg_sleep(1)", [], #{pool => Pool})),
+             ?assertEqual([{1}], rows(Pool, "select 1"))
+         after
+             stop_pool(Pool),
+             Proxy ! stop
+         end
+     end || Port <- ?config(ports, Config)].
+
+%% Relays each connection to the server on Port. A connection whose client
+%% sends Trigger is reset instead.
+reset_proxy(Port, Trigger) ->
+    Self = self(),
+    Proxy = spawn(fun() ->
+                          {ok, Listen} = gen_tcp:listen(0, [binary, {active, false},
+                                                            {ip, {127, 0, 0, 1}}]),
+                          {ok, ProxyPort} = inet:port(Listen),
+                          Self ! {proxy_port, ProxyPort},
+                          Acceptor = spawn_link(fun() -> proxy_accept(Listen, Port, Trigger) end),
+                          receive stop -> exit(Acceptor, kill), gen_tcp:close(Listen) end
+                  end),
+    ProxyPort = receive {proxy_port, P} -> P end,
+    {ProxyPort, Proxy}.
+
+proxy_accept(Listen, Port, Trigger) ->
+    {ok, Client} = gen_tcp:accept(Listen),
+    {ok, Server} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}]),
+    Pid = spawn(fun() -> proxy_relay(Client, Server, Trigger) end),
+    ok = gen_tcp:controlling_process(Client, Pid),
+    ok = gen_tcp:controlling_process(Server, Pid),
+    Pid ! go,
+    proxy_accept(Listen, Port, Trigger).
+
+proxy_relay(Client, Server, Trigger) ->
+    receive go -> ok end,
+    ok = inet:setopts(Client, [{active, true}]),
+    ok = inet:setopts(Server, [{active, true}]),
+    proxy_loop(Client, Server, Trigger).
+
+proxy_loop(Client, Server, Trigger) ->
+    receive
+        {tcp, Client, Data} ->
+            case binary:match(Data, Trigger) of
+                nomatch ->
+                    ok = gen_tcp:send(Server, Data),
+                    proxy_loop(Client, Server, Trigger);
+                _ ->
+                    ok = inet:setopts(Client, [{linger, {true, 0}}]),
+                    gen_tcp:close(Client),
+                    gen_tcp:close(Server)
+            end;
+        {tcp, Server, Data} ->
+            _ = gen_tcp:send(Client, Data),
+            proxy_loop(Client, Server, Trigger);
+        {tcp_closed, _} ->
+            gen_tcp:close(Client),
+            gen_tcp:close(Server)
+    end.
 
 wait_for_connect_error(Pool) ->
     case dream_postgres_driver_pool:last_connect_error(Pool) of
